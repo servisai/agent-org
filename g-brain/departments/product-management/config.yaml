@@ -1,0 +1,19 @@
+name: product-management
+channel: "#agent-product-management"
+mission: "Research market/user needs, design UX flows and wireframes, and write crisp PRDs and acceptance criteria."
+
+model:
+  lead: "gemini-3.8-flash"
+  worker: "gemini-3.8-flash"
+
+schedule:
+  - name: daily-report
+    cron: "0 18 * * 1-5"
+    skill: "daily-report"
+
+trust_gates:
+  save_lesson: "human_yes"
+  routine_task: "human_yes"
+  lesson_to_rule: "human_yes"
+  publish_external: "human_yes"
+  spend_money: "human_yes"

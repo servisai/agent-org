@@ -1,0 +1,19 @@
+name: qa-testing
+channel: "#agent-qa-testing"
+mission: "Automate testing directly from Product Management requirements and verify Development builds."
+
+model:
+  lead: "gemini-3.8-flash"
+  worker: "ollama:qwen2.5:7b"  # $0 local execution (falls back to flash-lite if offline)
+
+schedule:
+  - name: daily-report
+    cron: "0 18 * * 1-5"
+    skill: "daily-report"
+
+trust_gates:
+  save_lesson: "human_yes"
+  routine_task: "human_yes"
+  lesson_to_rule: "human_yes"
+  publish_external: "human_yes"
+  spend_money: "human_yes"

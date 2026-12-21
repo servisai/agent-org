@@ -1,0 +1,132 @@
+import { App } from "@slack/bolt";
+import { ENV, loadDepartments } from "./config.js";
+import { resolveApprovalGate, upsertTask } from "./db.js";
+import { agentQueue } from "./queue.js";
+
+const departments = loadDepartments();
+const channelNameToDept = new Map<string, string>();
+for (const [name, cfg] of departments.entries()) {
+  channelNameToDept.set(cfg.channel.replace(/^#/, ""), name);
+}
+
+const app = new App({
+  token: ENV.slackBotToken,
+  appToken: ENV.slackAppToken,
+  signingSecret: ENV.slackSigningSecret,
+  socketMode: true,
+});
+
+// Cache Slack channel_id -> channel_name to avoid repeated API lookups
+const channelIdCache = new Map<string, string>();
+
+async function getChannelName(channelId: string): Promise<string | null> {
+  if (channelIdCache.has(channelId)) {
+    return channelIdCache.get(channelId)!;
+  }
+  const info = await app.client.conversations.info({ channel: channelId });
+  const name = info.channel?.name;
+  if (name) channelIdCache.set(channelId, name);
+  return name ?? null;
+}
+
+// Listen to messages in mapped #agent-* department channels
+app.message(async ({ message, say }) => {
+  if (message.subtype || !("text" in message) || !message.text) return;
+  if ("bot_id" in message && message.bot_id) return;
+
+  const channelName = await getChannelName(message.channel);
+  if (!channelName) return;
+
+  const dept = channelNameToDept.get(channelName);
+  if (!dept) return;
+
+  // One Slack thread = one task
+  const taskId = ("thread_ts" in message && message.thread_ts) || message.ts;
+
+  await upsertTask({
+    taskId,
+    department: dept,
+    channelId: message.channel,
+    status: "queued",
+    summary: message.text.slice(0, 200),
+  });
+
+  await agentQueue.add("lead-task", {
+    kind: "lead-task",
+    taskId,
+    department: dept,
+    channelId: message.channel,
+    userText: message.text,
+    requestedBy: message.user ?? "unknown",
+  });
+
+  await say({
+    thread_ts: taskId,
+    text: `:hourglass_flowing_sand: Queued for *${dept}* (\`task:${taskId}\`).`,
+  });
+});
+
+// Handle Human-in-the-Loop Approve / Reject button clicks
+app.action(/^gate_(approve|reject):(\d+)$/, async ({ action, ack, body, client }) => {
+  await ack();
+  if (action.type !== "button" || !("action_id" in action)) return;
+
+  const match = action.action_id.match(/^gate_(approve|reject):(\d+)$/);
+  if (!match) return;
+
+  const decision = match[1] === "approve" ? "approved" : "rejected";
+  const gateId = Number(match[2]);
+  const userId = body.user.id;
+
+  const resolved = await resolveApprovalGate({
+    gateId,
+    status: decision,
+    decidedBy: userId,
+  });
+
+  if (!resolved) return;
+
+  if (decision === "approved") {
+    const channelId =
+      "channel" in body && body.channel?.id ? body.channel.id : "";
+    await agentQueue.add("execute-approved-action", {
+      kind: "execute-approved-action",
+      taskId: resolved.task_id,
+      department: String(resolved.payload.department ?? "customer-service"),
+      channelId,
+      gateId,
+      actionCategory: resolved.action_category,
+      payload: resolved.payload,
+    });
+  }
+
+  if ("message" in body && body.message && "channel" in body && body.channel) {
+    const badge = decision === "approved" ? ":white_check_mark: Approved" : ":x: Rejected";
+    await client.chat.update({
+      channel: body.channel.id,
+      ts: body.message.ts,
+      text: `${badge} by <@${userId}> (gate #${gateId})`,
+      blocks: [
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `${badge} by <@${userId}> — *${resolved.action_category}* (gate #${gateId})`,
+          },
+        },
+      ],
+    });
+  }
+});
+
+async function main() {
+  await app.start();
+  console.log(
+    `Slack control plane running. Loaded departments: ${[...departments.keys()].join(", ")}`
+  );
+}
+
+main().catch((err) => {
+  console.error("Fatal Slack app error:", err);
+  process.exit(1);
+});

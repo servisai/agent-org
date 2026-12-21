@@ -1,0 +1,619 @@
+import { GoogleGenAI } from "@google/genai";
+import { App } from "@slack/bolt";
+import { Job, Worker } from "bullmq";
+import { buildDailyReport, syncBoardMarkdown } from "./board.js";
+import {
+  loadDepartmentContext,
+  saveHtmlArtifact,
+  saveLesson,
+  writeLogbookEntry,
+} from "./brain.js";
+import { DepartmentConfig, ENV, loadDepartments } from "./config.js";
+import {
+  createApprovalGate,
+  createBoardItem,
+  getDailyTokenSummary,
+  getOrgCostBreakdown,
+  listBoardItems,
+  recordTokenUsage,
+  updateBoardItemStatus,
+  upsertTask,
+} from "./db.js";
+import {
+  AGENT_QUEUE_NAME,
+  ApprovedActionPayload,
+  DailyReportPayload,
+  flowProducer,
+  LeadTaskPayload,
+  redisConnection,
+  WorkerSubtaskPayload,
+} from "./queue.js";
+
+const departments = loadDepartments();
+const genai = new GoogleGenAI({ apiKey: ENV.geminiApiKey });
+
+async function generateWithRetry(
+  params: Parameters<typeof genai.models.generateContent>[0],
+  maxAttempts = 4
+) {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await genai.models.generateContent(params);
+    } catch (err: unknown) {
+      lastErr = err;
+      const status =
+        typeof err === "object" && err !== null && "status" in err
+          ? Number((err as { status: unknown }).status)
+          : 0;
+      const msg = err instanceof Error ? err.message : String(err);
+      const causeCode =
+        typeof err === "object" &&
+        err !== null &&
+        "cause" in err &&
+        typeof (err as { cause?: { code?: string } }).cause?.code === "string"
+          ? (err as { cause: { code: string } }).cause.code
+          : "";
+      const isDailyQuota =
+        status === 429 &&
+        (msg.includes("PerDay") || msg.includes("GenerateRequestsPerDay"));
+      const isTransientNetwork =
+        msg.includes("fetch failed") ||
+        ["ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "UND_ERR_SOCKET"].includes(causeCode);
+
+      if (
+        !isDailyQuota &&
+        (status === 503 || status === 429 || isTransientNetwork) &&
+        attempt < maxAttempts
+      ) {
+        const delayMs = 2000 * 2 ** (attempt - 1);
+        console.warn(
+          `Gemini transient error (${status || causeCode || msg}) on attempt ${attempt}, retrying in ${delayMs}ms...`
+        );
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+const slack = new App({
+  token: ENV.slackBotToken,
+  signingSecret: ENV.slackSigningSecret || "worker-unused",
+}).client;
+
+interface SynthesizePayload {
+  kind: "synthesize-task";
+  taskId: string;
+  department: string;
+  channelId: string;
+  userText: string;
+}
+
+interface PlanOutput {
+  mode?: "direct" | "delegate";
+  answer?: string;
+  subtasks?: Array<{ title: string; prompt: string }>;
+}
+
+type AnyJobPayload =
+  | LeadTaskPayload
+  | WorkerSubtaskPayload
+  | SynthesizePayload
+  | ApprovedActionPayload
+  | DailyReportPayload;
+
+function estimateUsd(model: string, inputTokens: number, outputTokens: number): number {
+  if (model.startsWith("ollama:")) return 0;
+  if (model.includes("flash-lite")) {
+    return inputTokens * (0.075 / 1_000_000) + outputTokens * (0.3 / 1_000_000);
+  }
+  const isPro = model.includes("pro");
+  const inRate = isPro ? 1.25 / 1_000_000 : 0.15 / 1_000_000;
+  const outRate = isPro ? 5.0 / 1_000_000 : 0.6 / 1_000_000;
+  return inputTokens * inRate + outputTokens * outRate;
+}
+
+async function generateText(params: {
+  model: string;
+  prompt: string;
+  json?: boolean;
+  taskId?: string;
+  department: string;
+}): Promise<string> {
+  if (params.model.startsWith("ollama:")) {
+    const ollamaModel = params.model.slice("ollama:".length);
+    try {
+      const resp = await fetch(`${ENV.ollamaUrl}/api/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: ollamaModel,
+          prompt: params.prompt,
+          stream: false,
+          ...(params.json ? { format: "json" } : {}),
+        }),
+      });
+      if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        response?: string;
+        prompt_eval_count?: number;
+        eval_count?: number;
+      };
+      await trackUsage({
+        taskId: params.taskId,
+        department: params.department,
+        model: params.model,
+        usageMetadata: {
+          promptTokenCount: data.prompt_eval_count ?? 0,
+          candidatesTokenCount: data.eval_count ?? 0,
+        },
+      });
+      return data.response ?? "";
+    } catch (err) {
+      console.warn(
+        `Ollama (${ollamaModel}) unavailable, falling back to gemini-3.5-flash-lite:`,
+        err instanceof Error ? err.message : err
+      );
+      return generateText({ ...params, model: "gemini-3.5-flash-lite" });
+    }
+  }
+
+  const response = await generateWithRetry({
+    model: params.model,
+    contents: [{ role: "user", parts: [{ text: params.prompt }] }],
+    ...(params.json ? { config: { responseMimeType: "application/json" } } : {}),
+  });
+  await trackUsage({
+    taskId: params.taskId,
+    department: params.department,
+    model: params.model,
+    usageMetadata: response.usageMetadata,
+  });
+  return response.text ?? "";
+}
+
+const DAILY_BUDGET_USD: Record<string, number> = {
+  "product-management": 5.0,
+  development: 15.0,
+  "qa-testing": 10.0,
+  "customer-service": 5.0,
+  finance: 2.0,
+};
+
+const alertedToday = new Set<string>();
+
+async function trackUsage(params: {
+  taskId?: string;
+  department: string;
+  model: string;
+  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+}) {
+  const inputTokens = params.usageMetadata?.promptTokenCount ?? 0;
+  const outputTokens = params.usageMetadata?.candidatesTokenCount ?? 0;
+  if (inputTokens === 0 && outputTokens === 0) return;
+  await recordTokenUsage({
+    taskId: params.taskId,
+    department: params.department,
+    model: params.model,
+    inputTokens,
+    outputTokens,
+    estimatedCostUsd: estimateUsd(params.model, inputTokens, outputTokens),
+  });
+
+  const budget = DAILY_BUDGET_USD[params.department];
+  const alertKey = `${new Date().toISOString().slice(0, 10)}:${params.department}`;
+  if (budget && !alertedToday.has(alertKey) && ENV.slackBotToken) {
+    const [summary] = await getDailyTokenSummary(params.department);
+    const spent = summary ? Number(summary.cost_usd) : 0;
+    if (spent >= budget * 0.8) {
+      alertedToday.add(alertKey);
+      const list = await slack.conversations.list({
+        types: "public_channel,private_channel",
+        limit: 200,
+      });
+      const financeChannelId = list.channels?.find((c) => c.name === "agent-finance")?.id;
+      if (financeChannelId) {
+        await slack.chat.postMessage({
+          channel: financeChannelId,
+          text: `:warning: *Budget Alert*: *${params.department}* has spent *$${spent.toFixed(4)}* today (${((spent / budget) * 100).toFixed(0)}% of its $${budget.toFixed(2)} daily budget).`,
+        });
+      }
+    }
+  }
+}
+
+async function postThread(channelId: string, threadTs: string, text: string) {
+  if (!ENV.slackBotToken) return;
+  await slack.chat.postMessage({ channel: channelId, thread_ts: threadTs, text });
+}
+
+async function postApprovalPrompt(params: {
+  channelId: string;
+  threadTs: string;
+  gateId: number;
+  category: string;
+  preview: string;
+}) {
+  if (!ENV.slackBotToken) return;
+  await slack.chat.postMessage({
+    channel: params.channelId,
+    thread_ts: params.threadTs,
+    text: `Approval required for ${params.category}`,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: `*Approval Required* (\`${params.category}\` · gate #${params.gateId})\n\n${params.preview.slice(0, 2500)}`,
+        },
+      },
+      {
+        type: "actions",
+        elements: [
+          {
+            type: "button",
+            text: { type: "plain_text", text: "Approve" },
+            style: "primary",
+            action_id: `gate_approve:${params.gateId}`,
+          },
+          {
+            type: "button",
+            text: { type: "plain_text", text: "Reject" },
+            style: "danger",
+            action_id: `gate_reject:${params.gateId}`,
+          },
+        ],
+      },
+    ],
+  });
+}
+
+async function formatContextPrompt(
+  dept: DepartmentConfig,
+  ctx: Awaited<ReturnType<typeof loadDepartmentContext>>
+): Promise<string> {
+  const lessonsText = ctx.relevantLessons.length
+    ? ctx.relevantLessons
+        .map((l) => `### ${l.title} (score: ${l.similarity.toFixed(2)})\n${l.content}`)
+        .join("\n\n")
+    : "No prior lessons matched.";
+
+  const skillsText = Object.entries(ctx.skills)
+    .map(([name, md]) => `### Skill: ${name}\n${md}`)
+    .join("\n\n");
+
+  const boardItems = (await listBoardItems(dept.name))
+    .filter((b) => b.status !== "done")
+    .slice(0, 10);
+  const boardText = boardItems.length
+    ? boardItems
+        .map((b) => `- #${b.id} [${b.status}] (${b.priority}) ${b.title}`)
+        .join("\n")
+    : "(no active board items)";
+
+  const sections = [
+    `You are the ${dept.name} department agent. Mission: ${dept.mission}`,
+    ctx.orgDefaults ? `## ORG-WIDE PREFERENCES\n${ctx.orgDefaults}` : "",
+    `## MUST REMEMBER\n${ctx.mustRemember || "(empty)"}`,
+    `## LIVE AGILE BOARD\n${boardText}`,
+    `## SKILLS\n${skillsText || "(none)"}`,
+    `## RELEVANT LESSONS\n${lessonsText}`,
+  ].filter(Boolean);
+
+  if (dept.name === "finance") {
+    const breakdown = await getOrgCostBreakdown();
+    const costText = breakdown.length
+      ? breakdown
+          .map(
+            (r) =>
+              `- ${r.department} (${r.model}): today ${r.today_tokens} tokens ($${r.today_cost_usd}) | month ${r.month_tokens} tokens ($${r.month_cost_usd})`
+          )
+          .join("\n")
+      : "(no token usage recorded in Postgres yet)";
+    sections.push(`## LIVE ORG TOKEN & COST TELEMETRY\n${costText}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+async function finalizeTask(params: {
+  dept: DepartmentConfig;
+  taskId: string;
+  channelId: string;
+  userText: string;
+  logDetails: string;
+  finalSummary: string;
+}) {
+  let slackText = params.finalSummary;
+  const htmlMatch = slackText.match(/```html\s*([\s\S]*?)```/i);
+  if (htmlMatch?.[1]) {
+    const artifactPath = saveHtmlArtifact({
+      department: params.dept.name,
+      taskId: params.taskId,
+      html: htmlMatch[1].trim(),
+    });
+    slackText =
+      slackText.replace(htmlMatch[0], "").trim() +
+      `\n\n:art: *Interactive HTML Wireframe saved*: \`${artifactPath}\``;
+  }
+
+  writeLogbookEntry({
+    department: params.dept.name,
+    taskId: params.taskId,
+    summary: params.userText.slice(0, 140),
+    details: params.logDetails,
+  });
+
+  await postThread(params.channelId, params.taskId, slackText);
+
+  if (params.dept.trust_gates.routine_task === "human_yes") {
+    const gateId = await createApprovalGate({
+      taskId: params.taskId,
+      actionCategory: "routine_task",
+      payload: {
+        department: params.dept.name,
+        summary: params.finalSummary.slice(0, 500),
+      },
+    });
+    await updateBoardItemStatus({ taskId: params.taskId, status: "review" });
+    await syncBoardMarkdown(params.dept.name);
+    await upsertTask({
+      taskId: params.taskId,
+      department: params.dept.name,
+      channelId: params.channelId,
+      status: "waiting_approval",
+    });
+    await postApprovalPrompt({
+      channelId: params.channelId,
+      threadTs: params.taskId,
+      gateId,
+      category: "routine_task",
+      preview: "Approve to mark this task *Done* on the Agile board.",
+    });
+  } else {
+    await updateBoardItemStatus({ taskId: params.taskId, status: "done" });
+    await syncBoardMarkdown(params.dept.name);
+    await upsertTask({
+      taskId: params.taskId,
+      department: params.dept.name,
+      channelId: params.channelId,
+      status: "done",
+    });
+  }
+}
+
+async function handleLeadTask(payload: LeadTaskPayload) {
+  const dept = departments.get(payload.department);
+  if (!dept) throw new Error(`Unknown department: ${payload.department}`);
+
+  await upsertTask({
+    taskId: payload.taskId,
+    department: payload.department,
+    channelId: payload.channelId,
+    status: "running",
+  });
+
+  await createBoardItem({
+    department: payload.department,
+    taskId: payload.taskId,
+    title: payload.userText.slice(0, 120),
+    description: payload.userText,
+    status: "in_progress",
+  });
+  await syncBoardMarkdown(payload.department);
+
+  const ctx = await loadDepartmentContext(payload.department, payload.userText);
+  const systemPrompt = await formatContextPrompt(dept, ctx);
+
+  const raw =
+    (await generateText({
+      model: dept.model.lead,
+      json: true,
+      taskId: payload.taskId,
+      department: payload.department,
+      prompt: `${systemPrompt}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered completely in a single step, return JSON:\n{"mode":"direct","answer":"<complete markdown deliverable>"}\n- If it asks for multiple deliverables (e.g. PRD + wireframes, or multi-part research/code/tests), delegate parallel workers by returning JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}\nReturn ONLY valid JSON.`,
+    })) || '{"mode":"delegate","subtasks":[]}';
+
+  let plan: PlanOutput;
+  try {
+    plan = JSON.parse(raw) as PlanOutput;
+  } catch {
+    plan = { mode: "direct", answer: raw };
+  }
+
+  // 1-call fast path: skip worker fan-out and synthesize step
+  if (plan.mode === "direct" && plan.answer) {
+    await finalizeTask({
+      dept,
+      taskId: payload.taskId,
+      channelId: payload.channelId,
+      userText: payload.userText,
+      logDetails: plan.answer,
+      finalSummary: plan.answer,
+    });
+    return;
+  }
+
+  const subtasks =
+    plan.subtasks && plan.subtasks.length > 0
+      ? plan.subtasks
+      : [{ title: "Handle task", prompt: payload.userText }];
+
+  await postThread(
+    payload.channelId,
+    payload.taskId,
+    `:thread: Dispatching *${subtasks.length}* worker thread(s): ${subtasks
+      .map((s) => `\`${s.title}\``)
+      .join(", ")}`
+  );
+
+  // Fan out subtasks in parallel; synthesize-task runs once all children finish
+  const flowJobOpts = {
+    attempts: 4,
+    backoff: { type: "exponential" as const, delay: 3000 },
+  };
+  await flowProducer.add({
+    name: "synthesize-task",
+    queueName: AGENT_QUEUE_NAME,
+    opts: flowJobOpts,
+    data: {
+      kind: "synthesize-task",
+      taskId: payload.taskId,
+      department: payload.department,
+      channelId: payload.channelId,
+      userText: payload.userText,
+    } satisfies SynthesizePayload,
+    children: subtasks.map((st) => ({
+      name: "worker-subtask",
+      queueName: AGENT_QUEUE_NAME,
+      opts: flowJobOpts,
+      data: {
+        kind: "worker-subtask",
+        taskId: payload.taskId,
+        department: payload.department,
+        channelId: payload.channelId,
+        subtaskTitle: st.title,
+        subtaskPrompt: st.prompt,
+      } satisfies WorkerSubtaskPayload,
+    })),
+  });
+}
+
+async function handleWorkerSubtask(payload: WorkerSubtaskPayload): Promise<string> {
+  const dept = departments.get(payload.department);
+  if (!dept) throw new Error(`Unknown department: ${payload.department}`);
+
+  const ctx = await loadDepartmentContext(payload.department, payload.subtaskPrompt);
+  const systemPrompt = await formatContextPrompt(dept, ctx);
+
+  const output =
+    (await generateText({
+      model: dept.model.worker,
+      taskId: payload.taskId,
+      department: payload.department,
+      prompt: `${systemPrompt}\n\n---\nSubtask: ${payload.subtaskTitle}\nInstructions: ${payload.subtaskPrompt}`,
+    })) || "(no output)";
+  await postThread(
+    payload.channelId,
+    payload.taskId,
+    `:white_check_mark: Worker \`${payload.subtaskTitle}\` finished.`
+  );
+  return `### ${payload.subtaskTitle}\n${output}`;
+}
+
+async function handleSynthesizeTask(job: Job<SynthesizePayload>) {
+  const payload = job.data;
+  const dept = departments.get(payload.department);
+  if (!dept) throw new Error(`Unknown department: ${payload.department}`);
+
+  const childrenValues = await job.getChildrenValues<string>();
+  const workerOutputs = Object.values(childrenValues).join("\n\n");
+
+  const finalSummary =
+    (await generateText({
+      model: dept.model.lead,
+      taskId: payload.taskId,
+      department: payload.department,
+      prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final response for the Slack thread, including any drafted external reply if applicable.`,
+    })) || workerOutputs;
+
+  await finalizeTask({
+    dept,
+    taskId: payload.taskId,
+    channelId: payload.channelId,
+    userText: payload.userText,
+    logDetails: `${workerOutputs}\n\n## Final Synthesis\n${finalSummary}`,
+    finalSummary,
+  });
+}
+
+async function handleApprovedAction(payload: ApprovedActionPayload) {
+  if (payload.actionCategory === "save_lesson") {
+    await saveLesson({
+      department: payload.department,
+      slug: String(payload.payload.slug ?? `lesson-${Date.now()}`),
+      title: String(payload.payload.title ?? "Lesson Learned"),
+      body: String(payload.payload.body ?? ""),
+    });
+  }
+
+  await updateBoardItemStatus({ taskId: payload.taskId, status: "done" });
+  await syncBoardMarkdown(payload.department);
+  await upsertTask({
+    taskId: payload.taskId,
+    department: payload.department,
+    channelId: payload.channelId,
+    status: "done",
+  });
+
+  if (payload.channelId) {
+    await postThread(
+      payload.channelId,
+      payload.taskId,
+      `:rocket: Executed approved action \`${payload.actionCategory}\` (gate #${payload.gateId}).`
+    );
+  }
+}
+
+async function handleDailyReport(payload: DailyReportPayload) {
+  const report = await buildDailyReport(payload.department);
+  const logPath = writeLogbookEntry({
+    department: payload.department,
+    taskId: `daily-report-${new Date().toISOString().slice(0, 10)}`,
+    summary: `Daily progress report for ${payload.department}`,
+    details: report,
+  });
+
+  if (ENV.slackBotToken) {
+    const clean = payload.channelName.replace(/^#/, "");
+    const list = await slack.conversations.list({
+      types: "public_channel,private_channel",
+      limit: 200,
+    });
+    const channelId = list.channels?.find((c) => c.name === clean)?.id;
+    if (channelId) {
+      await slack.chat.postMessage({ channel: channelId, text: report });
+    }
+  }
+  console.log(`Generated daily report for ${payload.department}: ${logPath}`);
+}
+
+const worker = new Worker<AnyJobPayload>(
+  AGENT_QUEUE_NAME,
+  async (job) => {
+    switch (job.data.kind) {
+      case "lead-task":
+        return handleLeadTask(job.data);
+      case "worker-subtask":
+        return handleWorkerSubtask(job.data);
+      case "synthesize-task":
+        return handleSynthesizeTask(job as Job<SynthesizePayload>);
+      case "execute-approved-action":
+        return handleApprovedAction(job.data);
+      case "daily-report":
+        return handleDailyReport(job.data);
+    }
+  },
+  {
+    connection: redisConnection,
+    concurrency: 5,
+  }
+);
+
+worker.on("failed", async (job, err) => {
+  console.error(`Job ${job?.id} (${job?.name}) failed:`, err);
+  if (job?.data && "taskId" in job.data && "channelId" in job.data) {
+    await upsertTask({
+      taskId: job.data.taskId,
+      department: job.data.department,
+      channelId: job.data.channelId,
+      status: "failed",
+    }).catch(() => {});
+  }
+});
+
+console.log(
+  `Worker box online (concurrency=5). Departments: ${[...departments.keys()].join(", ")}`
+);

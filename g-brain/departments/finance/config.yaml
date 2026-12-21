@@ -1,0 +1,19 @@
+name: finance
+channel: "#agent-finance"
+mission: "Track token consumption, LLM/cloud spend, and per-department budgets; alert on overruns."
+
+model:
+  lead: "gemini-3.5-flash-lite"
+  worker: "gemini-3.5-flash-lite"
+
+schedule:
+  - name: daily-report
+    cron: "0 18 * * 1-5"
+    skill: "daily-report"
+
+trust_gates:
+  save_lesson: "human_yes"
+  routine_task: "human_yes"
+  lesson_to_rule: "human_yes"
+  publish_external: "human_yes"
+  spend_money: "human_yes"

@@ -1,0 +1,20 @@
+name: customer-service
+channel: "#agent-customer-service"
+mission: "Handle bug feedback and support inquiries, draft customer responses, and deliver a daily summary."
+
+model:
+  lead: "gemini-3.5-flash-lite"      # Fast, low-cost planning and synthesis
+  worker: "gemini-3.5-flash-lite"    # High-volume triage, classification, and drafting
+
+schedule:
+  - name: daily-summary
+    cron: "0 18 * * 1-5"
+    skill: "daily-summary"
+
+# Progressive trust matrix (Day 1: everything requires human approval)
+trust_gates:
+  save_lesson: "human_yes"
+  routine_task: "human_yes"
+  lesson_to_rule: "human_yes"
+  publish_external: "human_yes"   # Always gated
+  spend_money: "human_yes"        # Always gated
