@@ -1,3 +1,4 @@
+import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import { App } from "@slack/bolt";
 import { Job, Worker } from "bullmq";
@@ -8,7 +9,7 @@ import {
   saveLesson,
   writeLogbookEntry,
 } from "./brain.js";
-import { DepartmentConfig, ENV, loadDepartments } from "./config.js";
+import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
   createBoardItem,
@@ -334,9 +335,11 @@ async function finalizeTask(params: {
       taskId: params.taskId,
       html: htmlMatch[1].trim(),
     });
+    const filename = path.basename(artifactPath);
+    const previewUrl = `${getArtifactsBaseUrl()}/artifacts/${params.dept.name}/${filename}`;
     slackText =
       slackText.replace(htmlMatch[0], "").trim() +
-      `\n\n:art: *Interactive HTML Wireframe saved*: \`${artifactPath}\``;
+      `\n\n:art: *Interactive Wireframe*: ${previewUrl}\n_Local file: \`${artifactPath}\`_`;
   }
 
   writeLogbookEntry({

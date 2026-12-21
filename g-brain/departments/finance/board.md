@@ -28,6 +28,8 @@
 - **[P1]** #22 is there a dashboard for the organization and the departments where i can see all information such as budget, tasks etc (`task:1797867233.289629`)
 
 ## Done
+- **[P1]** #35 reduce the dev and qa budget to 5 usd per day as well (`task:1797890356.086429`)
+- **[P1]** #34 whats the cost incurred so far? (`task:1797890292.617919`)
 - **[P1]** #21 what the expected costs daily for each department? (`task:1797867158.695649`)
 - **[P1]** #16 what is the daily cost limit for pay as you go billing? (`task:1797864944.853169`)
 

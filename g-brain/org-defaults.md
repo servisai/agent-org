@@ -9,7 +9,7 @@
 ## UI & Wireframe Standards
 - **Never use Mermaid for UI wireframes** (Slack does not render Mermaid).
 - **In Slack**: Draw screen-by-screen wireframes using clean **Unicode box-drawing** (`┌─┐ │ └─┘`, `[ Button ]`, `[________]`) inside monospace code blocks.
-- **Interactive HTML**: Whenever designing UI or wireframes, also include one self-contained `html` fenced code block (`<!DOCTYPE html>...`) with clean CSS so the runtime automatically saves it to `artifacts/<taskId>-wireframe.html` for browser preview.
+- **Interactive HTML**: Whenever designing UI or wireframes, also include one self-contained `html` fenced code block (`<!DOCTYPE html>...`) with clean CSS so the runtime automatically saves it to `artifacts/<taskId>-wireframe.html` and posts a LAN/staging HTTP URL (`http://<host-lan-ip>:3100/artifacts/<dept>/<file>`) accessible from other devices on the same Wi-Fi.
 
 ## Cost & Model Routing
 - Use `gemini-3.5-flash-lite` for Finance and Customer Service.

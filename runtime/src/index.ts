@@ -1,4 +1,5 @@
 import { App } from "@slack/bolt";
+import { startArtifactsServer } from "./artifactsServer.js";
 import { ENV, loadDepartments } from "./config.js";
 import { resolveApprovalGate, upsertTask } from "./db.js";
 import { agentQueue } from "./queue.js";
@@ -120,6 +121,7 @@ app.action(/^gate_(approve|reject):(\d+)$/, async ({ action, ack, body, client }
 });
 
 async function main() {
+  startArtifactsServer();
   await app.start();
   console.log(
     `Slack control plane running. Loaded departments: ${[...departments.keys()].join(", ")}`

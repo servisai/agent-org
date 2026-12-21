@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
@@ -18,9 +19,34 @@ export const ENV = {
   redisUrl: process.env.REDIS_URL ?? "redis://localhost:6379",
   embedderUrl: process.env.EMBEDDER_URL ?? "http://localhost:8100",
   ollamaUrl: process.env.OLLAMA_URL ?? "http://localhost:11434",
+  artifactsPort: Number(process.env.ARTIFACTS_PORT ?? 3100),
+  publicBaseUrl: process.env.PUBLIC_BASE_URL ?? "",
   geminiApiKey: process.env.GEMINI_API_KEY ?? "",
   gBrainDir: process.env.G_BRAIN_DIR ?? path.join(ROOT_DIR, "g-brain"),
 };
+
+/** Detect the host's primary non-internal IPv4 address on the Wi-Fi / LAN. */
+export function getHostLanIp(): string {
+  const nets = os.networkInterfaces();
+  // Prefer macOS Wi-Fi interface (en0) first, then any non-internal IPv4
+  const preferred = ["en0", "en1", "eth0", "wlan0"];
+  for (const name of preferred) {
+    for (const net of nets[name] ?? []) {
+      if (net.family === "IPv4" && !net.internal) return net.address;
+    }
+  }
+  for (const entries of Object.values(nets)) {
+    for (const net of entries ?? []) {
+      if (net.family === "IPv4" && !net.internal) return net.address;
+    }
+  }
+  return "127.0.0.1";
+}
+
+export function getArtifactsBaseUrl(): string {
+  if (ENV.publicBaseUrl) return ENV.publicBaseUrl.replace(/\/+$/, "");
+  return `http://${getHostLanIp()}:${ENV.artifactsPort}`;
+}
 
 export type TrustPolicy = "human_yes" | "auto";
 
