@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Internal Product Wiki & Knowledge Base</title>
+  <style>
+    :root {
+      --bg-primary: #0f172a;
+      --bg-secondary: #1e293b;
+      --bg-card: #334155;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent-blue: #38bdf8;
+      --accent-green: #4ade80;
+      --accent-purple: #c084fc;
+      --border-color: #475569;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+      background-color: var(--bg-primary);
+      color: var(--text-main);
+      line-height: 1.6;
+      padding: 24px;
+    }
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+    }
+    header {
+      border-bottom: 1px solid var(--border-color);
+      padding-bottom: 20px;
+      margin-bottom: 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    h1 { font-size: 1.75rem; color: #fff; }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 9999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent-blue);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+    }
+    .alert-banner {
+      background: rgba(74, 222, 128, 0.1);
+      border: 1px solid rgba(74, 222, 128, 0.3);
+      border-radius: 8px;
+      padding: 14px 18px;
+      margin-bottom: 24px;
+      color: var(--accent-green);
+      font-size: 0.95rem;
+    }
+    .card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border-color);
+      border-radius: 10px;
+      padding: 24px;
+      margin-bottom: 24px;
+    }
+    .card h2 {
+      font-size: 1.25rem;
+      margin-bottom: 12px;
+      color: var(--accent-blue);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 14px;
+      font-size: 0.9rem;
+    }
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-color);
+    }
+    th {
+      background-color: var(--bg-card);
+      color: #fff;
+      font-weight: 600;
+    }
+    tr:hover td {
+      background-color: rgba(255, 255, 255, 0.02);
+    }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .tag-oss { background: rgba(192, 132, 252, 0.2); color: var(--accent-purple); }
+    .tag-commercial { background: rgba(56, 189, 248, 0.2); color: var(--accent-blue); }
+    code {
+      background: #090d16;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+      color: #38bdf8;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Internal Knowledge Base & Wiki</h1>
+        <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 4px;">Product Management & Architecture Research</p>
+      </div>
+      <span class="badge">LAN Host: 192.168.86.165:3100</span>
+    </header>
+
+    <div class="alert-banner">
+      <strong>Status:</strong> Wiki Server Active. If accessing across Wi-Fi devices, ensure the server was initiated with <code>--bind 0.0.0.0</code>.
+    </div>
+
+    <div class="card">
+      <h2>1. Competitive Landscape & Alternatives Analysis</h2>
+      <p style="color: var(--text-muted); margin-bottom: 14px;">
+        Comprehensive market analysis comparing commercial platforms and open-source multi-agent orchestration frameworks.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Product / Framework</th>
+            <th>Type</th>
+            <th>Core Strengths</th>
+            <th>Gaps / Our Differentiation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>AutoGen (Microsoft)</strong></td>
+            <td><span class="tag tag-oss">Open Source</span></td>
+            <td>Multi-agent conversable loops, code execution sandbox.</td>
+            <td>Lacks department-level agile boards, Slack ergonomics, and cost guardrails.</td>
+          </tr>
+          <tr>
+            <td><strong>CrewAI</strong></td>
+            <td><span class="tag tag-oss">Open Source</span></td>
+            <td>Role-based agent design, intuitive task delegation pipelines.</td>
+            <td>Requires external state management; does not natively integrate real-time LAN artifacts.</td>
+          </tr>
+          <tr>
+            <td><strong>LangGraph</strong></td>
+            <td><span class="tag tag-oss">Open Source</span></td>
+            <td>Cyclical graphs, state persistence, fine-grained control.</td>
+            <td>Steep engineering learning curve; developer-centric rather than business-ready.</td>
+          </tr>
+          <tr>
+            <td><strong>Devin / Cognition</strong></td>
+            <td><span class="tag tag-commercial">Commercial</span></td>
+            <td>Autonomous software engineering with browser & terminal.</td>
+            <td>Expensive, closed-source, specialized in pure coding rather than full cross-functional PM/QA/Dev workflows.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>2. Key Product Advantages & Value Proposition</h2>
+      <ul style="margin-left: 20px; color: var(--text-muted); line-height: 1.8;">
+        <li><strong style="color: #fff;">Departmental Hierarchy:</strong> Specialization across PM, Dev, and QA with strict verification handoffs.</li>
+        <li><strong style="color: #fff;">Zero-Wait Slack Deliverables:</strong> Elimination of placeholder responses; instantaneous production-grade artifacts.</li>
+        <li><strong style="color: #fff;">Dual Wireframing:</strong> Unicode box wireframes directly in chat accompanied by real-time LAN interactive HTML rendering.</li>
+        <li><strong style="color: #fff;">Cost-Aware Model Routing:</strong> Frugal routing using local LLMs for subtasks and frontier reasoning models for strategic PM & Dev code.</li>
+      </ul>
+    </div>
+  </div>
+</body>
+</html>

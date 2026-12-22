@@ -1,428 +1,267 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>servisai.nl — AI Department Deployment</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>servisai.nl — On-Demand AI Departments</title>
   <style>
     :root {
-      --bg-primary: #0f172a;
-      --bg-card: #1e293b;
-      --bg-subtle: #334155;
+      --bg: #0b0f17;
+      --card-bg: #141b26;
+      --card-border: #222f3e;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
       --text-main: #f8fafc;
       --text-muted: #94a3b8;
-      --primary: #3b82f6;
-      --primary-hover: #2563eb;
-      --accent-green: #10b981;
-      --accent-amber: #f59e0b;
-      --border-color: #334155;
+      --success: #10b981;
+      --warning: #f59e0b;
     }
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      -webkit-tap-highlight-color: transparent;
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    body { background-color: var(--bg); color: var(--text-main); min-height: 100vh; display: flex; flex-direction: column; }
+    header {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 1rem 2rem; background: #0f172a; border-bottom: 1px solid var(--card-border);
+      position: sticky; top: 0; z-index: 10;
     }
-    body {
-      background: var(--bg-primary);
-      color: var(--text-main);
-      display: flex;
-      justify-content: center;
-      min-height: 100vh;
-      padding: 0;
-    }
-    .mobile-shell {
-      width: 100%;
-      max-width: 440px;
-      min-height: 100vh;
-      background: #0f172a;
-      display: flex;
-      flex-direction: column;
+    .logo { font-size: 1.25rem; font-weight: 700; color: #38bdf8; display: flex; align-items: center; gap: 0.5rem; }
+    nav { display: flex; gap: 1rem; }
+    button { cursor: pointer; border: none; border-radius: 6px; font-weight: 500; transition: all 0.2s ease; }
+    .btn-primary { background: var(--accent); color: #fff; padding: 0.6rem 1.2rem; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-outline { background: transparent; border: 1px solid var(--card-border); color: var(--text-main); padding: 0.5rem 1rem; }
+    .btn-outline:hover { background: #1e293b; }
+    .btn-sm { padding: 0.35rem 0.75rem; font-size: 0.825rem; }
+    .btn-danger { background: #ef4444; color: white; }
+    .btn-danger:hover { background: #dc2626; }
+    main { max-width: 1200px; width: 100%; margin: 0 auto; padding: 2rem 1.5rem; flex: 1; }
+    .hero { text-align: center; margin-bottom: 3rem; }
+    .hero h1 { font-size: 2.25rem; margin-bottom: 0.75rem; color: #f8fafc; }
+    .hero p { color: var(--text-muted); font-size: 1.1rem; max-width: 600px; margin: 0 auto 1.5rem; }
+    .tabs { display: flex; gap: 0.5rem; margin-bottom: 1.5rem; border-bottom: 1px solid var(--card-border); padding-bottom: 0.5rem; }
+    .tab-btn { background: none; color: var(--text-muted); padding: 0.5rem 1rem; border-radius: 4px; }
+    .tab-btn.active { background: #1e293b; color: #38bdf8; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1.5rem; }
+    .card {
+      background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 8px;
+      padding: 1.5rem; display: flex; flex-direction: column; justify-content: space-between;
       position: relative;
-      box-shadow: 0 10px 25px rgba(0,0,0,0.5);
     }
-    /* Top App Bar */
-    .top-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 14px 18px;
-      background: rgba(15, 23, 42, 0.95);
-      backdrop-filter: blur(10px);
-      position: sticky;
-      top: 0;
-      z-index: 100;
-      border-bottom: 1px solid var(--border-color);
+    .card-header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 1rem; }
+    .status-badge { font-size: 0.75rem; padding: 0.2rem 0.6rem; border-radius: 999px; font-weight: 600; }
+    .status-active { background: rgba(16, 185, 129, 0.2); color: var(--success); }
+    .status-paused { background: rgba(245, 158, 11, 0.2); color: var(--warning); }
+    .metrics { margin: 1rem 0; font-size: 0.9rem; color: var(--text-muted); line-height: 1.6; }
+    .actions { display: flex; gap: 0.5rem; margin-top: 1rem; }
+    /* Modal Styles */
+    .modal-overlay {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.7); display: none;
+      align-items: center; justify-content: center; z-index: 100; backdrop-filter: blur(4px);
     }
-    .brand {
-      font-weight: 700;
-      font-size: 1.15rem;
-      letter-spacing: -0.5px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
+    .modal-overlay.open { display: flex; }
+    .modal {
+      background: #1e293b; border: 1px solid var(--card-border); border-radius: 10px;
+      padding: 2rem; max-width: 500px; width: 90%;
     }
-    .brand span {
-      color: var(--primary);
+    .form-group { margin-bottom: 1.2rem; }
+    .form-group label { display: block; font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.4rem; }
+    .form-control {
+      width: 100%; padding: 0.6rem 0.8rem; background: #0f172a; border: 1px solid #334155;
+      color: #fff; border-radius: 6px; font-size: 0.95rem;
     }
-    .badge-live {
-      font-size: 0.65rem;
-      background: rgba(16, 185, 129, 0.2);
-      color: var(--accent-green);
-      padding: 2px 6px;
-      border-radius: 999px;
-      font-weight: 600;
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: #0284c7; color: white;
+      padding: 0.75rem 1.25rem; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+      opacity: 0; transform: translateY(10px); transition: all 0.3s ease; pointer-events: none;
+      z-index: 1000;
     }
-    .icon-btn {
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      font-size: 1.1rem;
-      cursor: pointer;
-      padding: 6px;
-    }
-
-    /* Scroll Content */
-    .content {
-      padding: 16px;
-      flex: 1;
-      padding-bottom: 90px;
-    }
-
-    /* Hero Banner */
-    .hero-card {
-      background: linear-gradient(135deg, #1e3a8a 0%, #1e293b 100%);
-      border-radius: 16px;
-      padding: 18px;
-      margin-bottom: 20px;
-      border: 1px solid #2563eb44;
-    }
-    .hero-card h2 {
-      font-size: 1.2rem;
-      margin-bottom: 6px;
-      font-weight: 700;
-    }
-    .hero-card p {
-      font-size: 0.85rem;
-      color: #cbd5e1;
-      margin-bottom: 14px;
-      line-height: 1.4;
-    }
-    .btn-cta {
-      width: 100%;
-      background: var(--primary);
-      color: #fff;
-      border: none;
-      padding: 12px 16px;
-      border-radius: 10px;
-      font-weight: 600;
-      font-size: 0.9rem;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      box-shadow: 0 4px 12px rgba(59, 130, 246, 0.4);
-    }
-    .btn-cta:active {
-      transform: scale(0.98);
-      background: var(--primary-hover);
-    }
-
-    /* Section Titles */
-    .section-title {
-      font-size: 0.8rem;
-      text-transform: uppercase;
-      letter-spacing: 0.8px;
-      color: var(--text-muted);
-      margin: 18px 0 10px 4px;
-      font-weight: 700;
-    }
-
-    /* Department Cards */
-    .dept-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: 12px;
-      padding: 14px;
-      margin-bottom: 12px;
-      transition: transform 0.15s ease;
-    }
-    .dept-card:active {
-      transform: scale(0.99);
-    }
-    .dept-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      margin-bottom: 8px;
-    }
-    .dept-title {
-      font-size: 0.98rem;
-      font-weight: 600;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .status-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--accent-green);
-      box-shadow: 0 0 6px var(--accent-green);
-    }
-    .dept-meta {
-      font-size: 0.78rem;
-      color: var(--text-muted);
-      line-height: 1.5;
-      margin-bottom: 12px;
-    }
-    .card-actions {
-      display: flex;
-      gap: 8px;
-    }
-    .btn-action {
-      flex: 1;
-      background: var(--bg-subtle);
-      color: var(--text-main);
-      border: 1px solid transparent;
-      padding: 8px;
-      border-radius: 8px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-
-    /* Horizontal Template Chips */
-    .template-scroll {
-      display: flex;
-      gap: 10px;
-      overflow-x: auto;
-      padding-bottom: 8px;
-      scrollbar-width: none;
-    }
-    .template-scroll::-webkit-scrollbar {
-      display: none;
-    }
-    .template-chip {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      padding: 10px 14px;
-      border-radius: 10px;
-      white-space: nowrap;
-      font-size: 0.8rem;
-      font-weight: 500;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-    }
-
-    /* KPI Stats Bar */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-top: 14px;
-    }
-    .kpi-box {
-      background: var(--bg-card);
-      border: 1px solid var(--border-color);
-      border-radius: 10px;
-      padding: 12px;
-    }
-    .kpi-label {
-      font-size: 0.72rem;
-      color: var(--text-muted);
-    }
-    .kpi-val {
-      font-size: 1.15rem;
-      font-weight: 700;
-      margin-top: 4px;
-      color: var(--text-main);
-    }
-
-    /* Floating Bottom Navigation */
-    .bottom-nav {
-      position: fixed;
-      bottom: 0;
-      left: 50%;
-      transform: translateX(-50%);
-      width: 100%;
-      max-width: 440px;
-      background: rgba(15, 23, 42, 0.96);
-      backdrop-filter: blur(12px);
-      border-top: 1px solid var(--border-color);
-      display: flex;
-      justify-content: space-around;
-      padding: 10px 0 16px 0;
-      z-index: 200;
-    }
-    .nav-item {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 4px;
-      color: var(--text-muted);
-      font-size: 0.72rem;
-      background: none;
-      border: none;
-      cursor: pointer;
-    }
-    .nav-item.active {
-      color: var(--primary);
-      font-weight: 600;
-    }
-    .nav-icon {
-      font-size: 1.2rem;
-    }
-
-    /* Action Toast */
-    #toast {
-      visibility: hidden;
-      min-width: 200px;
-      background-color: var(--primary);
-      color: #fff;
-      text-align: center;
-      border-radius: 8px;
-      padding: 10px 14px;
-      position: fixed;
-      z-index: 300;
-      left: 50%;
-      bottom: 75px;
-      transform: translateX(-50%);
-      font-size: 0.82rem;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-    }
-    #toast.show {
-      visibility: visible;
-      animation: fadein 0.3s, fadeout 0.3s 1.7s;
-    }
-    @keyframes fadein { from { bottom: 60px; opacity: 0; } to { bottom: 75px; opacity: 1; } }
-    @keyframes fadeout { from { bottom: 75px; opacity: 1; } to { bottom: 60px; opacity: 0; } }
+    .toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
 <body>
-  <div class="mobile-shell">
-    <!-- Top App Bar -->
-    <header class="top-bar">
-      <div class="brand">
-        <span>servisai</span>.nl
-        <div class="badge-live">LIVE PODS</div>
-      </div>
-      <div>
-        <button class="icon-btn" onclick="notify('No unread notifications')">🔔</button>
-        <button class="icon-btn" onclick="notify('Acme Corp workspace')">👤</button>
-      </div>
-    </header>
-
-    <!-- Main Screen Content -->
-    <main class="content">
-      <!-- Hero Action -->
-      <div class="hero-card">
-        <h2>Deploy an AI Department</h2>
-        <p>Instantly spawn specialized autonomous agents for Support, Dev, or Finance on demand.</p>
-        <button class="btn-cta" onclick="notify('Launching Deployment Wizard...')">+ Deploy Department Now</button>
-      </div>
-
-      <!-- Quick Template Presets -->
-      <div class="section-title">Quick Templates</div>
-      <div class="template-scroll">
-        <div class="template-chip" onclick="notify('Loaded: Customer Support Pod')">💬 Support Pod</div>
-        <div class="template-chip" onclick="notify('Loaded: Dev & QA Pipeline')">💻 Dev & QA</div>
-        <div class="template-chip" onclick="notify('Loaded: Invoicing & Finance')">💶 Finance Agent</div>
-        <div class="template-chip" onclick="notify('Loaded: Lead Gen Outreach')">📈 Growth Pod</div>
-      </div>
-
-      <!-- Active Deployments -->
-      <div class="section-title">Active Autonomous Departments (3)</div>
-      
-      <div class="dept-card">
-        <div class="dept-header">
-          <div class="dept-title">
-            <div class="status-dot"></div> Customer Support Agent Pod
-          </div>
-          <span style="font-size: 0.72rem; color: var(--accent-green); font-weight: 600;">Healthy</span>
-        </div>
-        <div class="dept-meta">
-          • 4 Active Workers (Zendesk / Intercom connector)<br>
-          • 99.4% resolution rate • 1.2m avg response
-        </div>
-        <div class="card-actions">
-          <button class="btn-action" onclick="notify('Opening Support Pod settings')">Configure</button>
-          <button class="btn-action" onclick="notify('Streaming Live Activity Log')">Live Logs</button>
-        </div>
-      </div>
-
-      <div class="dept-card">
-        <div class="dept-header">
-          <div class="dept-title">
-            <div class="status-dot"></div> Product & QA Pipeline
-          </div>
-          <span style="font-size: 0.72rem; color: var(--accent-green); font-weight: 600;">Active</span>
-        </div>
-        <div class="dept-meta">
-          • 2 Product Agents, 1 QA Test Automator<br>
-          • 14 PRDs drafted • 100% CI compliance
-        </div>
-        <div class="card-actions">
-          <button class="btn-action" onclick="notify('Opening Board')">Sprint Board</button>
-          <button class="btn-action" onclick="notify('Opening PRDs')">View PRDs</button>
-        </div>
-      </div>
-
-      <!-- Platform Metrics -->
-      <div class="section-title">Operating Metrics</div>
-      <div class="kpi-grid">
-        <div class="kpi-box">
-          <div class="kpi-label">Daily Token Spend</div>
-          <div class="kpi-val">€14.20</div>
-        </div>
-        <div class="kpi-box">
-          <div class="kpi-label">Tasks Completed</div>
-          <div class="kpi-val">384 <span style="font-size: 0.7rem; color: var(--accent-green);">+12%</span></div>
-        </div>
-      </div>
-    </main>
-
-    <!-- Bottom Navigation Bar -->
-    <nav class="bottom-nav">
-      <button class="nav-item active" onclick="selectNav(this, 'Home')">
-        <span class="nav-icon">🏠</span>
-        <span>Home</span>
-      </button>
-      <button class="nav-item" onclick="selectNav(this, 'Departments')">
-        <span class="nav-icon">🤖</span>
-        <span>Depts</span>
-      </button>
-      <button class="nav-item" onclick="selectNav(this, 'Analytics')">
-        <span class="nav-icon">📊</span>
-        <span>Metrics</span>
-      </button>
-      <button class="nav-item" onclick="selectNav(this, 'Settings')">
-        <span class="nav-icon">⚙️</span>
-        <span>Org</span>
-      </button>
+  <header>
+    <div class="logo">⚡ servisai.nl</div>
+    <nav>
+      <button class="btn-outline btn-sm" id="btnDocs" onclick="showToast('Documentation opened')">Documentation</button>
+      <button class="btn-primary btn-sm" id="btnOpenModal" onclick="openDeployModal()">+ Deploy Department</button>
     </nav>
+  </header>
 
-    <!-- Toast Notification -->
-    <div id="toast">Action triggered</div>
+  <main>
+    <section class="hero">
+      <h1>Instant On-Demand AI Departments</h1>
+      <p>Configure and spin up self-orchestrating agent departments with autonomous SLA monitoring.</p>
+      <button class="btn-primary" onclick="openDeployModal()">Deploy New Department</button>
+      <button class="btn-outline" style="margin-left: 0.5rem;" onclick="resetDemo()">Reset System Demo</button>
+    </section>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="filterDepartments('all', this)">All Units (<span id="countAll">3</span>)</button>
+      <button class="tab-btn" onclick="filterDepartments('active', this)">Active (<span id="countActive">2</span>)</button>
+      <button class="tab-btn" onclick="filterDepartments('paused', this)">Paused (<span id="countPaused">1</span>)</button>
+    </div>
+
+    <div class="grid" id="deptGrid">
+      <!-- Department Cards dynamically rendered/managed -->
+    </div>
+  </main>
+
+  <!-- Deploy Modal -->
+  <div class="modal-overlay" id="modalOverlay">
+    <div class="modal">
+      <h2 style="margin-bottom: 1rem;">Deploy AI Department</h2>
+      <div class="form-group">
+        <label>Department Type</label>
+        <select class="form-control" id="deptType">
+          <option value="Customer Support">Customer Support Pod (L1-L3)</option>
+          <option value="Product & Engineering">Product & Engineering Pod</option>
+          <option value="Growth & Marketing">Growth & Marketing Ops</option>
+          <option value="Finance & Procurement">Finance & Procurement</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Pod Identifier / Name</label>
+        <input class="form-control" type="text" id="deptName" placeholder="e.g. EMEA Support Agents" value="Support Agents - Alpha" />
+      </div>
+      <div class="form-group">
+        <label>Orchestration SLA Level</label>
+        <select class="form-control" id="deptSla">
+          <option value="99.9% Autonomous Delivery (Standard)">99.9% Autonomous Delivery</option>
+          <option value="Real-Time Streaming / Low Latency">Real-Time Streaming (< 200ms)</option>
+        </select>
+      </div>
+      <div style="display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.5rem;">
+        <button class="btn-outline" onclick="closeDeployModal()">Cancel</button>
+        <button class="btn-primary" onclick="createDepartment()">Confirm & Launch</button>
+      </div>
+    </div>
   </div>
 
+  <div class="toast" id="toastMessage">Notification</div>
+
   <script>
-    function notify(msg) {
-      const t = document.getElementById('toast');
-      t.innerText = msg;
-      t.className = 'show';
-      setTimeout(() => { t.className = t.className.replace('show', ''); }, 2000);
+    let departments = [
+      { id: 1, name: 'Product Engineering Pod', type: 'Product & Engineering', status: 'active', metric: 'Velocity: 38 PRs verified/week' },
+      { id: 2, name: 'Autonomous Growth Team', type: 'Growth & Marketing', status: 'active', metric: 'Qualified Leads: +24% MoM' },
+      { id: 3, name: 'Procurement & Accounting', type: 'Finance & Procurement', status: 'paused', metric: 'Standby: Triggered on purchase invoice' }
+    ];
+
+    let currentFilter = 'all';
+
+    function renderDepartments() {
+      const grid = document.getElementById('deptGrid');
+      grid.innerHTML = '';
+      
+      const filtered = departments.filter(d => currentFilter === 'all' || d.status === currentFilter);
+      
+      filtered.forEach(dept => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        const isAct = dept.status === 'active';
+        card.innerHTML = `
+          <div>
+            <div class="card-header">
+              <div>
+                <h3 style="font-size: 1.1rem;">${dept.name}</h3>
+                <div style="font-size: 0.8rem; color: #64748b; margin-top: 2px;">${dept.type}</div>
+              </div>
+              <span class="status-badge ${isAct ? 'status-active' : 'status-paused'}">
+                ${isAct ? '● Active' : '❚❚ Paused'}
+              </span>
+            </div>
+            <div class="metrics">${dept.metric}</div>
+          </div>
+          <div class="actions">
+            <button class="btn-outline btn-sm" onclick="toggleStatus(${dept.id})">
+              ${isAct ? 'Pause Department' : 'Activate'}
+            </button>
+            <button class="btn-outline btn-sm" onclick="testRun(${dept.id})">Run Healthcheck</button>
+            <button class="btn-sm btn-danger" onclick="deleteDept(${dept.id})">Remove</button>
+          </div>
+        `;
+        grid.appendChild(card);
+      });
+
+      document.getElementById('countAll').innerText = departments.length;
+      document.getElementById('countActive').innerText = departments.filter(d => d.status === 'active').length;
+      document.getElementById('countPaused').innerText = departments.filter(d => d.status === 'paused').length;
     }
 
-    function selectNav(el, name) {
-      document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
-      el.classList.add('active');
-      notify(`Switched to ${name}`);
+    function filterDepartments(filter, btn) {
+      currentFilter = filter;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderDepartments();
     }
+
+    function openDeployModal() {
+      document.getElementById('modalOverlay').classList.add('open');
+    }
+
+    function closeDeployModal() {
+      document.getElementById('modalOverlay').classList.remove('open');
+    }
+
+    function createDepartment() {
+      const name = document.getElementById('deptName').value.trim() || 'New Agent Pod';
+      const type = document.getElementById('deptType').value;
+      const newDept = {
+        id: Date.now(),
+        name: name,
+        type: type,
+        status: 'active',
+        metric: 'Status: Provisioned just now • Ready for tasks'
+      };
+      departments.unshift(newDept);
+      closeDeployModal();
+      renderDepartments();
+      showToast(`Successfully spun up ${name}`);
+    }
+
+    function toggleStatus(id) {
+      const dept = departments.find(d => d.id === id);
+      if (dept) {
+        dept.status = dept.status === 'active' ? 'paused' : 'active';
+        renderDepartments();
+        showToast(`${dept.name} is now ${dept.status}`);
+      }
+    }
+
+    function testRun(id) {
+      const dept = departments.find(d => d.id === id);
+      showToast(`⚡ Health check passed for ${dept.name} (Latency: 42ms)`);
+    }
+
+    function deleteDept(id) {
+      departments = departments.filter(d => d.id !== id);
+      renderDepartments();
+      showToast('Department removed');
+    }
+
+    function resetDemo() {
+      departments = [
+        { id: 1, name: 'Product Engineering Pod', type: 'Product & Engineering', status: 'active', metric: 'Velocity: 38 PRs verified/week' },
+        { id: 2, name: 'Autonomous Growth Team', type: 'Growth & Marketing', status: 'active', metric: 'Qualified Leads: +24% MoM' },
+        { id: 3, name: 'Procurement & Accounting', type: 'Finance & Procurement', status: 'paused', metric: 'Standby: Triggered on purchase invoice' }
+      ];
+      renderDepartments();
+      showToast('Demo state reset successfully');
+    }
+
+    function showToast(text) {
+      const toast = document.getElementById('toastMessage');
+      toast.innerText = text;
+      toast.classList.add('show');
+      setTimeout(() => toast.classList.remove('show'), 2800);
+    }
+
+    // Close modal on Escape or background click
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDeployModal(); });
+    document.getElementById('modalOverlay').addEventListener('click', (e) => {
+      if (e.target.id === 'modalOverlay') closeDeployModal();
+    });
+
+    // Initial render
+    renderDepartments();
   </script>
 </body>
 </html>

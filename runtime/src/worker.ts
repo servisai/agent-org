@@ -22,6 +22,7 @@ import {
 } from "./db.js";
 import {
   AGENT_QUEUE_NAME,
+  agentQueue,
   ApprovedActionPayload,
   DailyReportPayload,
   flowProducer,
@@ -29,6 +30,24 @@ import {
   redisConnection,
   WorkerSubtaskPayload,
 } from "./queue.js";
+import { runInDockerSandbox, SandboxSpec } from "./sandbox.js";
+
+interface HandoffItem {
+  department: string;
+  priority?: "p0" | "p1" | "p2";
+  title: string;
+  prompt: string;
+}
+
+async function resolveSlackChannelId(channelName: string): Promise<string | null> {
+  if (!ENV.slackBotToken) return null;
+  const clean = channelName.replace(/^#/, "");
+  const list = await slack.conversations.list({
+    types: "public_channel,private_channel",
+    limit: 200,
+  });
+  return list.channels?.find((c) => c.name === clean)?.id ?? null;
+}
 
 const departments = loadDepartments();
 const genai = new GoogleGenAI({ apiKey: ENV.geminiApiKey });
@@ -342,6 +361,46 @@ async function finalizeTask(params: {
       `\n\n:art: *Interactive Wireframe*: ${previewUrl}\n_Local file: \`${artifactPath}\`_`;
   }
 
+  // Extract optional cross-department handoffs block
+  let handoffs: HandoffItem[] = [];
+  const handoffMatch = slackText.match(/```handoffs\s*([\s\S]*?)```/i);
+  if (handoffMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(handoffMatch[1].trim()) as HandoffItem[];
+      handoffs = parsed.filter((h) => h.department && departments.has(h.department) && h.title && h.prompt);
+      if (handoffs.length > 0) {
+        const listText = handoffs
+          .map((h) => `• *#${h.department}* [${(h.priority ?? "p1").toUpperCase()}]: ${h.title}`)
+          .join("\n");
+        slackText =
+          slackText.replace(handoffMatch[0], "").trim() +
+          `\n\n:arrow_right: *Proposed Downstream Handoffs*\n${listText}`;
+      }
+    } catch {
+      // Leave raw text if JSON is malformed
+    }
+  }
+
+  // Extract optional OpenHands-style sandbox-exec block (dev & qa only)
+  let sandboxSpec: SandboxSpec | null = null;
+  const sandboxMatch = slackText.match(/```sandbox-exec\s*([\s\S]*?)```/i);
+  if (
+    sandboxMatch?.[1] &&
+    (params.dept.name === "development" || params.dept.name === "qa-testing")
+  ) {
+    try {
+      const parsed = JSON.parse(sandboxMatch[1].trim()) as SandboxSpec;
+      if (parsed.command) {
+        sandboxSpec = parsed;
+        slackText =
+          slackText.replace(sandboxMatch[0], "").trim() +
+          `\n\n:gear: *Proposed Sandbox Command* (\`${parsed.image ?? "node:22-alpine"}\`): \`${parsed.command}\``;
+      }
+    } catch {
+      // Leave raw text if JSON is malformed
+    }
+  }
+
   writeLogbookEntry({
     department: params.dept.name,
     taskId: params.taskId,
@@ -350,6 +409,36 @@ async function finalizeTask(params: {
   });
 
   await postThread(params.channelId, params.taskId, slackText);
+
+  if (handoffs.length > 0) {
+    const gateId = await createApprovalGate({
+      taskId: params.taskId,
+      actionCategory: "handoff",
+      payload: { department: params.dept.name, handoffs },
+    });
+    await postApprovalPrompt({
+      channelId: params.channelId,
+      threadTs: params.taskId,
+      gateId,
+      category: "handoff",
+      preview: `Dispatch ${handoffs.length} ticket(s) to: ${handoffs.map((h) => `*${h.department}*`).join(", ")}`,
+    });
+  }
+
+  if (sandboxSpec) {
+    const gateId = await createApprovalGate({
+      taskId: params.taskId,
+      actionCategory: "sandbox_exec",
+      payload: { department: params.dept.name, spec: sandboxSpec },
+    });
+    await postApprovalPrompt({
+      channelId: params.channelId,
+      threadTs: params.taskId,
+      gateId,
+      category: "sandbox_exec",
+      preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``,
+    });
+  }
 
   if (params.dept.trust_gates.routine_task === "human_yes") {
     const gateId = await createApprovalGate({
@@ -540,6 +629,69 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
       title: String(payload.payload.title ?? "Lesson Learned"),
       body: String(payload.payload.body ?? ""),
     });
+  }
+
+  if (payload.actionCategory === "handoff") {
+    const handoffs = (payload.payload.handoffs as HandoffItem[] | undefined) ?? [];
+    const dispatched: string[] = [];
+    for (const h of handoffs) {
+      const targetDept = departments.get(h.department);
+      if (!targetDept) continue;
+      const targetChannelId = await resolveSlackChannelId(targetDept.channel);
+      if (!targetChannelId) continue;
+
+      const posted = await slack.chat.postMessage({
+        channel: targetChannelId,
+        text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}`,
+      });
+      const newTaskId = posted.ts ?? `${Date.now()}`;
+      await upsertTask({
+        taskId: newTaskId,
+        department: h.department,
+        channelId: targetChannelId,
+        status: "queued",
+        summary: h.title,
+      });
+      await agentQueue.add("lead-task", {
+        kind: "lead-task",
+        taskId: newTaskId,
+        department: h.department,
+        channelId: targetChannelId,
+        userText: `${h.title}\n\n${h.prompt}`,
+        requestedBy: `handoff:${payload.department}`,
+      });
+      dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);
+    }
+    if (payload.channelId && dispatched.length > 0) {
+      await postThread(
+        payload.channelId,
+        payload.taskId,
+        `:incoming_envelope: Dispatched handoffs to: ${dispatched.join(", ")}`
+      );
+    }
+    return;
+  }
+
+  if (payload.actionCategory === "sandbox_exec") {
+    const spec = payload.payload.spec as SandboxSpec | undefined;
+    if (spec?.command) {
+      const result = await runInDockerSandbox({
+        department: payload.department,
+        taskId: payload.taskId,
+        spec,
+      });
+      const output = [
+        `:terminal: *Sandbox Result* (\`${result.image}\` · exit \`${result.exitCode}\`)`,
+        result.stdout ? `*stdout*\n\`\`\`\n${result.stdout.slice(0, 2500)}\n\`\`\`` : "",
+        result.stderr ? `*stderr*\n\`\`\`\n${result.stderr.slice(0, 1500)}\n\`\`\`` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      if (payload.channelId) {
+        await postThread(payload.channelId, payload.taskId, output);
+      }
+    }
+    return;
   }
 
   await updateBoardItemStatus({ taskId: payload.taskId, status: "done" });

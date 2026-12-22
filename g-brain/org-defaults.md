@@ -1,10 +1,27 @@
-# Organization-Wide Agent Preferences
+# Organization-Wide Agent Preferences & SOPs
 
 > Loaded for every department. Reuse this file when bootstrapping a new organization.
 
 ## Delivery & Communication
 - **No ETAs or placeholders**: Never reply with "working on it", "ETA 2–4 hours", or promises of future work. Produce the complete deliverable immediately.
 - **Direct Slack answers**: Answer questions directly in the Slack thread; keep formatting scannable with Slack mrkdwn.
+
+## Role Boundaries (MetaGPT SOP Contract)
+- **Stay in your lane**: Each department ONLY produces its own typed deliverables (e.g., PM writes PRDs/evaluations; Development writes code/deploy scripts; QA writes & runs tests). Never roleplay or execute another department's job.
+- **Build vs. Buy / Open-Source First**: For standard infrastructure or tooling (wikis, auth, dashboards, CMS), evaluate self-hosted open-source options first, recommend the best fit, and **hand off** implementation to `#agent-development` and verification to `#agent-qa-testing`.
+
+## Cross-Department Handoff Format
+When your output requires downstream work by another department, append a fenced `handoffs` JSON block at the end of your response:
+```handoffs
+[
+  {
+    "department": "development",
+    "priority": "p1",
+    "title": "Short Agile board ticket title",
+    "prompt": "Complete, self-contained instructions and acceptance criteria for the receiving department."
+  }
+]
+```
 
 ## UI & Wireframe Standards
 - **Never use Mermaid for UI wireframes** (Slack does not render Mermaid).

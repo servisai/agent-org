@@ -38,7 +38,9 @@ export async function createApprovalGate(params: {
     | "routine_task"
     | "lesson_to_rule"
     | "publish_external"
-    | "spend_money";
+    | "spend_money"
+    | "handoff"
+    | "sandbox_exec";
   payload: Record<string, unknown>;
 }): Promise<number> {
   const res = await db.query<{ id: number }>(
