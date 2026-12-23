@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { getHostLanIp, ROOT_DIR } from "./config.js";
+import { ENV, getHostLanIp, ROOT_DIR } from "./config.js";
 import { upsertEnvironment } from "./db.js";
 
 const execFileAsync = promisify(execFile);
@@ -66,10 +66,29 @@ async function deployGreenfield(params: {
   }
 
   const composeFile = path.join(deployDir, "docker-compose.yml");
-  if (!fs.existsSync(composeFile)) {
-    throw new Error(
-      `Missing docker-compose.yml in ${deployDir} for greenfield ${params.env} deploy.`
+  const dockerfile = path.join(deployDir, "Dockerfile");
+  const pkgFile = path.join(deployDir, "package.json");
+
+  if (!fs.existsSync(dockerfile) && fs.existsSync(pkgFile)) {
+    fs.writeFileSync(
+      dockerfile,
+      `FROM node:22-alpine\nWORKDIR /app\nCOPY package*.json ./\nRUN npm install --omit=dev\nCOPY . .\nEXPOSE ${params.port}\nCMD ["npm", "start"]\n`,
+      "utf-8"
     );
+  }
+
+  if (!fs.existsSync(composeFile)) {
+    if (fs.existsSync(dockerfile)) {
+      fs.writeFileSync(
+        composeFile,
+        `services:\n  app:\n    build: .\n    ports:\n      - "${params.port}:${params.port}"\n    environment:\n      - PORT=${params.port}\n      - DATABASE_URL=${ENV.databaseUrl.replace("localhost", "host.docker.internal")}\n    restart: unless-stopped\n`,
+        "utf-8"
+      );
+    } else {
+      throw new Error(
+        `Missing docker-compose.yml in ${deployDir} for greenfield ${params.env} deploy.`
+      );
+    }
   }
 
   const projectName = `${params.env}-${params.appName}`;
@@ -234,11 +253,14 @@ export async function runDeploy(params: {
     });
   }
 
+  const requestedPort = params.spec.port ?? 4100;
+  const safePort = requestedPort === ENV.artifactsPort ? 4100 : requestedPort;
+
   return deployGreenfield({
     appName,
     env: params.spec.env,
     taskId: params.taskId,
-    port: params.spec.port ?? 4100,
+    port: safePort,
     ttlHours,
     files: params.spec.files,
   });

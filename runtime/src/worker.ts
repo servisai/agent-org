@@ -589,28 +589,37 @@ async function handleLeadTask(payload: LeadTaskPayload) {
   const raw =
     (await generateText({
       model: dept.model.lead,
-      json: true,
       taskId: payload.taskId,
       department: payload.department,
-      prompt: `${systemPrompt}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered completely in a single step, return JSON:\n{"mode":"direct","answer":"<complete markdown deliverable>"}\n- If it asks for multiple deliverables (e.g. PRD + wireframes, or multi-part research/code/tests), delegate parallel workers by returning JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}\nReturn ONLY valid JSON.`,
-    })) || '{"mode":"delegate","subtasks":[]}';
+      prompt: `${systemPrompt}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered or built in a single step, respond directly in **clean Markdown** (do NOT wrap in JSON).\n- ONLY if it genuinely needs parallel workers, respond with ONLY valid JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}`,
+    })) || "";
 
-  let plan: PlanOutput;
-  try {
-    plan = JSON.parse(raw) as PlanOutput;
-  } catch {
-    plan = { mode: "direct", answer: raw };
+  const trimmed = raw.trim();
+  const unfenced = trimmed.replace(/^```json\s*|\s*```$/gi, "").trim();
+  let plan: PlanOutput | null = null;
+  if (unfenced.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(unfenced) as PlanOutput;
+      if (parsed.mode === "delegate" && Array.isArray(parsed.subtasks)) {
+        plan = parsed;
+      } else if (parsed.mode === "direct" && parsed.answer) {
+        plan = parsed;
+      }
+    } catch {
+      // Not valid JSON; treat as direct Markdown below
+    }
   }
 
-  // 1-call fast path: skip worker fan-out and synthesize step
-  if (plan.mode === "direct" && plan.answer) {
+  // 1-call fast path: direct Markdown (or parsed direct answer)
+  if (!plan || plan.mode !== "delegate") {
+    const directAnswer = plan?.answer ?? trimmed;
     await finalizeTask({
       dept,
       taskId: payload.taskId,
       channelId: payload.channelId,
       userText: payload.userText,
-      logDetails: plan.answer,
-      finalSummary: plan.answer,
+      logDetails: directAnswer,
+      finalSummary: directAnswer,
     });
     return;
   }
