@@ -19,6 +19,19 @@
 ```
 - The runtime will gate execution behind human approval and run it inside an isolated Docker container.
 
+## Persistent UAT & Prod Deployments
+- After sandbox tests pass, propose a persistent UAT deployment (or brownfield PR) using ONE `deploy-env` JSON block (human-gated):
+```deploy-env
+{
+  "appName": "my-app",
+  "env": "uat",
+  "mode": "greenfield",
+  "port": 4100,
+  "ttlHours": 72
+}
+```
+- For brownfield customer repos, set `"mode": "brownfield"` (and optional `"repoUrl"`, `"branch"`, `"files"`).
+
 ## Downstream SOP
 - Once implementation/deployment instructions or sandboxed build checks are ready, emit a `handoffs` block to `qa-testing` with exact URLs/endpoints and `REQ-*` criteria to verify.
 

@@ -5,6 +5,7 @@ mission: "Build software and apps from Product Management PRDs, maintain code qu
 model:
   lead: "gemini-3.8-flash"
   worker: "gemini-3.8-flash"
+  reviewer: "ollama:qwen2.5:7b"  # Cross-model code review ($0 local, falls back to flash-lite)
 
 schedule:
   - name: daily-report

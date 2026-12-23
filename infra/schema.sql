@@ -68,3 +68,21 @@ CREATE TABLE IF NOT EXISTS token_usage (
 
 CREATE INDEX IF NOT EXISTS idx_token_usage_dept_created ON token_usage (department, created_at);
 
+-- Persistent UAT & Production environment registry
+CREATE TABLE IF NOT EXISTS environments (
+    id SERIAL PRIMARY KEY,
+    app_name TEXT NOT NULL,
+    env TEXT NOT NULL, -- uat | prod
+    mode TEXT NOT NULL DEFAULT 'greenfield', -- greenfield | brownfield
+    url TEXT,
+    git_branch TEXT,
+    git_sha TEXT,
+    pr_url TEXT,
+    status TEXT NOT NULL DEFAULT 'active', -- active | expired | failed
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (app_name, env)
+);
+
+

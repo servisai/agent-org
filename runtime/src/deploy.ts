@@ -1,0 +1,245 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import { getHostLanIp, ROOT_DIR } from "./config.js";
+import { upsertEnvironment } from "./db.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface DeploySpec {
+  appName: string;
+  env: "uat" | "prod";
+  mode?: "greenfield" | "brownfield";
+  port?: number;
+  ttlHours?: number;
+  repoUrl?: string;
+  branch?: string;
+  commitMessage?: string;
+  files?: Record<string, string>;
+}
+
+export interface DeployResult {
+  appName: string;
+  env: "uat" | "prod";
+  mode: "greenfield" | "brownfield";
+  url?: string;
+  prUrl?: string;
+  details: string;
+}
+
+function safeAppName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+}
+
+function stageFiles(dir: string, files: Record<string, string>) {
+  for (const [relPath, content] of Object.entries(files)) {
+    const target = path.resolve(dir, relPath);
+    if (!target.startsWith(dir + path.sep)) {
+      throw new Error(`Invalid file path: ${relPath}`);
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content, "utf-8");
+  }
+}
+
+/** Greenfield: run persistent docker compose stack (uat-<app> or prod-<app>). */
+async function deployGreenfield(params: {
+  appName: string;
+  env: "uat" | "prod";
+  taskId: string;
+  port: number;
+  ttlHours: number;
+  files?: Record<string, string>;
+}): Promise<DeployResult> {
+  const safeTaskId = params.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const sourceDir = path.resolve(ROOT_DIR, "workspaces", "development", safeTaskId);
+  const deployDir = path.resolve(ROOT_DIR, "deployments", params.appName, params.env);
+  fs.mkdirSync(deployDir, { recursive: true });
+
+  // Copy from dev sandbox workspace if present, then overlay any provided files
+  if (fs.existsSync(sourceDir)) {
+    fs.cpSync(sourceDir, deployDir, { recursive: true });
+  }
+  if (params.files) {
+    stageFiles(deployDir, params.files);
+  }
+
+  const composeFile = path.join(deployDir, "docker-compose.yml");
+  if (!fs.existsSync(composeFile)) {
+    throw new Error(
+      `Missing docker-compose.yml in ${deployDir} for greenfield ${params.env} deploy.`
+    );
+  }
+
+  const projectName = `${params.env}-${params.appName}`;
+  await execFileAsync("docker-compose", ["-p", projectName, "up", "-d", "--build"], {
+    cwd: deployDir,
+    timeout: 120_000,
+  });
+
+  const url = `http://${getHostLanIp()}:${params.port}`;
+  await upsertEnvironment({
+    appName: params.appName,
+    env: params.env,
+    mode: "greenfield",
+    url,
+    status: "active",
+    ttlHours: params.env === "uat" ? params.ttlHours : undefined,
+  });
+
+  return {
+    appName: params.appName,
+    env: params.env,
+    mode: "greenfield",
+    url,
+    details: `Started persistent ${params.env.toUpperCase()} stack \`${projectName}\` at ${url}`,
+  };
+}
+
+/** Brownfield: branch, commit, push, and open PR (or trigger customer CI/CD webhook). */
+async function deployBrownfield(params: {
+  appName: string;
+  env: "uat" | "prod";
+  taskId: string;
+  repoUrl?: string;
+  branch?: string;
+  commitMessage?: string;
+  ttlHours: number;
+  files?: Record<string, string>;
+}): Promise<DeployResult> {
+  const webhookUrl =
+    params.env === "uat"
+      ? process.env.UAT_DEPLOY_WEBHOOK_URL
+      : process.env.PROD_PROMOTE_WEBHOOK_URL;
+
+  const repoUrl = params.repoUrl || process.env.TARGET_REPO_URL;
+  const branch = params.branch || `agent/${params.taskId.replace(/[^a-zA-Z0-9._-]/g, "-")}`;
+  let prUrl: string | undefined;
+  let gitSha: string | undefined;
+
+  if (repoUrl) {
+    const repoDir = path.resolve(ROOT_DIR, "workspaces", "repos", params.appName);
+    fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+
+    if (!fs.existsSync(path.join(repoDir, ".git"))) {
+      await execFileAsync("git", ["clone", repoUrl, repoDir], { timeout: 60_000 });
+    } else {
+      await execFileAsync("git", ["fetch", "origin"], { cwd: repoDir, timeout: 30_000 });
+    }
+
+    await execFileAsync("git", ["checkout", "-B", branch], { cwd: repoDir });
+    if (params.files) stageFiles(repoDir, params.files);
+
+    await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
+    const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain"], {
+      cwd: repoDir,
+    });
+    if (statusOut.trim()) {
+      await execFileAsync(
+        "git",
+        ["commit", "-m", params.commitMessage ?? `feat(${params.appName}): task ${params.taskId}`],
+        { cwd: repoDir }
+      );
+      await execFileAsync("git", ["push", "-u", "origin", branch], {
+        cwd: repoDir,
+        timeout: 60_000,
+      });
+    }
+
+    const { stdout: shaOut } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: repoDir,
+    });
+    gitSha = shaOut.trim();
+
+    // Open PR via GitHub CLI if installed
+    try {
+      const { stdout: prOut } = await execFileAsync(
+        "gh",
+        ["pr", "create", "--fill", "--head", branch],
+        { cwd: repoDir, timeout: 30_000 }
+      );
+      prUrl = prOut.trim();
+    } catch {
+      // gh CLI optional; branch is still pushed
+    }
+  }
+
+  let deployedUrl: string | undefined;
+  if (webhookUrl) {
+    const resp = await fetch(webhookUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        appName: params.appName,
+        env: params.env,
+        branch,
+        gitSha,
+        prUrl,
+      }),
+    });
+    if (resp.ok) {
+      const body = (await resp.json().catch(() => ({}))) as { url?: string };
+      deployedUrl = body.url;
+    }
+  }
+
+  await upsertEnvironment({
+    appName: params.appName,
+    env: params.env,
+    mode: "brownfield",
+    url: deployedUrl,
+    gitBranch: branch,
+    gitSha,
+    prUrl,
+    status: "active",
+    ttlHours: params.env === "uat" ? params.ttlHours : undefined,
+  });
+
+  return {
+    appName: params.appName,
+    env: params.env,
+    mode: "brownfield",
+    url: deployedUrl,
+    prUrl,
+    details: [
+      `Brownfield ${params.env.toUpperCase()} trigger completed for \`${params.appName}\``,
+      gitSha ? `Commit: \`${gitSha}\` on \`${branch}\`` : "",
+      prUrl ? `PR: ${prUrl}` : "",
+      deployedUrl ? `URL: ${deployedUrl}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+
+export async function runDeploy(params: {
+  taskId: string;
+  spec: DeploySpec;
+}): Promise<DeployResult> {
+  const appName = safeAppName(params.spec.appName);
+  const mode = params.spec.mode ?? "greenfield";
+  const ttlHours = params.spec.ttlHours ?? 72;
+
+  if (mode === "brownfield") {
+    return deployBrownfield({
+      appName,
+      env: params.spec.env,
+      taskId: params.taskId,
+      repoUrl: params.spec.repoUrl,
+      branch: params.spec.branch,
+      commitMessage: params.spec.commitMessage,
+      ttlHours,
+      files: params.spec.files,
+    });
+  }
+
+  return deployGreenfield({
+    appName,
+    env: params.spec.env,
+    taskId: params.taskId,
+    port: params.spec.port ?? 4100,
+    ttlHours,
+    files: params.spec.files,
+  });
+}

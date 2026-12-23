@@ -25,12 +25,13 @@
 - **[P1]** #1 what are the running costs for all departments? (`task:1797859115.699749`)
 
 ## Review
+- **[P1]** #56 whats the cost so far (`task:1798039162.198019`)
 - **[P1]** #22 is there a dashboard for the organization and the departments where i can see all information such as budget, tasks etc (`task:1797867233.289629`)
 
 ## Done
-- **[P1]** #41 whats the cost so far ? (`task:1797891773.777549`)
 - **[P1]** #39 whats the cost so far ? (`task:1797891773.777549`)
 - **[P1]** #42 always provide a total as the last row (`task:1797891773.777549`)
+- **[P1]** #41 whats the cost so far ? (`task:1797891773.777549`)
 - **[P1]** #35 reduce the dev and qa budget to 5 usd per day as well (`task:1797890356.086429`)
 - **[P1]** #34 whats the cost incurred so far? (`task:1797890292.617919`)
 - **[P1]** #21 what the expected costs daily for each department? (`task:1797867158.695649`)

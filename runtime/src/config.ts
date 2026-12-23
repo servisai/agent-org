@@ -62,6 +62,7 @@ export interface DepartmentConfig {
   model: {
     lead: string;
     worker: string;
+    reviewer?: string;
   };
   schedule?: Array<{ name: string; cron: string; skill: string }>;
   integrations?: {

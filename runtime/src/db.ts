@@ -40,7 +40,9 @@ export async function createApprovalGate(params: {
     | "publish_external"
     | "spend_money"
     | "handoff"
-    | "sandbox_exec";
+    | "sandbox_exec"
+    | "deploy_uat"
+    | "promote_prod";
   payload: Record<string, unknown>;
 }): Promise<number> {
   const res = await db.query<{ id: number }>(
@@ -228,5 +230,72 @@ export async function getOrgCostBreakdown(): Promise<
   `);
   return res.rows;
 }
+
+export interface EnvironmentRecord {
+  id: number;
+  app_name: string;
+  env: "uat" | "prod";
+  mode: "greenfield" | "brownfield";
+  url: string | null;
+  git_branch: string | null;
+  git_sha: string | null;
+  pr_url: string | null;
+  status: string;
+  expires_at: Date | null;
+}
+
+export async function upsertEnvironment(params: {
+  appName: string;
+  env: "uat" | "prod";
+  mode: "greenfield" | "brownfield";
+  url?: string;
+  gitBranch?: string;
+  gitSha?: string;
+  prUrl?: string;
+  status?: "active" | "expired" | "failed";
+  ttlHours?: number;
+}): Promise<EnvironmentRecord> {
+  const expiresAt =
+    params.ttlHours && params.env === "uat"
+      ? new Date(Date.now() + params.ttlHours * 3600_000)
+      : null;
+
+  const res = await db.query<EnvironmentRecord>(
+    `
+    INSERT INTO environments (app_name, env, mode, url, git_branch, git_sha, pr_url, status, expires_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT (app_name, env) DO UPDATE SET
+      mode = EXCLUDED.mode,
+      url = COALESCE(EXCLUDED.url, environments.url),
+      git_branch = COALESCE(EXCLUDED.git_branch, environments.git_branch),
+      git_sha = COALESCE(EXCLUDED.git_sha, environments.git_sha),
+      pr_url = COALESCE(EXCLUDED.pr_url, environments.pr_url),
+      status = EXCLUDED.status,
+      expires_at = COALESCE(EXCLUDED.expires_at, environments.expires_at),
+      updated_at = NOW()
+    RETURNING *
+    `,
+    [
+      params.appName,
+      params.env,
+      params.mode,
+      params.url ?? null,
+      params.gitBranch ?? null,
+      params.gitSha ?? null,
+      params.prUrl ?? null,
+      params.status ?? "active",
+      expiresAt,
+    ]
+  );
+  return res.rows[0];
+}
+
+export async function listEnvironments(): Promise<EnvironmentRecord[]> {
+  const res = await db.query<EnvironmentRecord>(
+    `SELECT * FROM environments ORDER BY updated_at DESC`
+  );
+  return res.rows;
+}
+
 
 

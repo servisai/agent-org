@@ -15,9 +15,11 @@ import {
   getDailyTokenSummary,
   getOrgCostBreakdown,
   listBoardItems,
+  listEnvironments,
   recordTokenUsage,
   upsertTask,
 } from "./db.js";
+import { DeploySpec, runDeploy } from "./deploy.js";
 import { getTicketProvider } from "./integrations/tickets.js";
 import { getWikiProvider } from "./integrations/wiki.js";
 import {
@@ -335,6 +337,19 @@ async function formatContextPrompt(
     sections.push(`## LIVE ORG TOKEN & COST TELEMETRY\n${costText}`);
   }
 
+  if (dept.name === "development" || dept.name === "qa-testing") {
+    const envs = (await listEnvironments()).filter((e) => e.status === "active");
+    if (envs.length > 0) {
+      const envText = envs
+        .map(
+          (e) =>
+            `- ${e.app_name} [${e.env}/${e.mode}]: ${e.url ?? e.pr_url ?? "pending"}`
+        )
+        .join("\n");
+      sections.push(`## LIVE ENVIRONMENTS (UAT / PROD)\n${envText}`);
+    }
+  }
+
   return sections.join("\n\n");
 }
 
@@ -401,6 +416,39 @@ async function finalizeTask(params: {
     }
   }
 
+  // Extract optional persistent UAT / Prod deployment block (development only)
+  let deploySpec: DeploySpec | null = null;
+  const deployMatch = slackText.match(/```deploy-env\s*([\s\S]*?)```/i);
+  if (deployMatch?.[1] && params.dept.name === "development") {
+    try {
+      const parsed = JSON.parse(deployMatch[1].trim()) as DeploySpec;
+      if (parsed.appName && (parsed.env === "uat" || parsed.env === "prod")) {
+        deploySpec = parsed;
+        slackText =
+          slackText.replace(deployMatch[0], "").trim() +
+          `\n\n:rocket: *Proposed ${parsed.env.toUpperCase()} Deploy* (\`${parsed.mode ?? "greenfield"}\`): \`${parsed.appName}\``;
+      }
+    } catch {
+      // Leave raw text if JSON is malformed
+    }
+  }
+
+  // Optional cross-model code review when reviewer model is configured
+  if (
+    params.dept.model.reviewer &&
+    (sandboxSpec || deploySpec || (params.dept.name === "development" && params.finalSummary.length > 800))
+  ) {
+    const review = await generateText({
+      model: params.dept.model.reviewer,
+      taskId: params.taskId,
+      department: params.dept.name,
+      prompt: `You are a senior independent code reviewer (${params.dept.model.reviewer}). Review the following engineering deliverable concisely for bugs, security risks, missing error handling, and testability. Output 3-6 bullet points and a verdict (APPROVE or REQUEST CHANGES).\n\n${params.finalSummary.slice(0, 6000)}`,
+    });
+    if (review.trim()) {
+      slackText += `\n\n:mag: *Cross-Model Code Review* (\`${params.dept.model.reviewer}\`)\n${review.trim()}`;
+    }
+  }
+
   writeLogbookEntry({
     department: params.dept.name,
     taskId: params.taskId,
@@ -437,6 +485,22 @@ async function finalizeTask(params: {
       gateId,
       category: "sandbox_exec",
       preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``,
+    });
+  }
+
+  if (deploySpec) {
+    const category = deploySpec.env === "prod" ? "promote_prod" : "deploy_uat";
+    const gateId = await createApprovalGate({
+      taskId: params.taskId,
+      actionCategory: category,
+      payload: { department: params.dept.name, spec: deploySpec },
+    });
+    await postApprovalPrompt({
+      channelId: params.channelId,
+      threadTs: params.taskId,
+      gateId,
+      category,
+      preview: `Deploy \`${deploySpec.appName}\` to *${deploySpec.env.toUpperCase()}* (${deploySpec.mode ?? "greenfield"})`,
     });
   }
 
@@ -739,6 +803,33 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         });
       }
     }
+    return;
+  }
+
+  if (payload.actionCategory === "deploy_uat" || payload.actionCategory === "promote_prod") {
+    const spec = payload.payload.spec as DeploySpec | undefined;
+    if (spec?.appName) {
+      const res = await runDeploy({ taskId: payload.taskId, spec });
+      if (payload.channelId) {
+        await postThread(
+          payload.channelId,
+          payload.taskId,
+          `:rocket: *${res.env.toUpperCase()} Deployment Ready* — ${res.details}`
+        );
+      }
+    }
+    const dept = departments.get(payload.department);
+    await getTicketProvider(dept).updateStatus({
+      department: payload.department,
+      taskId: payload.taskId,
+      status: "done",
+    });
+    await upsertTask({
+      taskId: payload.taskId,
+      department: payload.department,
+      channelId: payload.channelId,
+      status: "done",
+    });
     return;
   }
 
