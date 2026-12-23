@@ -1,7 +1,8 @@
 import { App } from "@slack/bolt";
 import { startArtifactsServer } from "./artifactsServer.js";
+import { syncBoardMarkdown } from "./board.js";
 import { ENV, loadDepartments } from "./config.js";
-import { resolveApprovalGate, upsertTask } from "./db.js";
+import { resolveApprovalGate, updateBoardItemStatus, upsertTask } from "./db.js";
 import { agentQueue } from "./queue.js";
 
 const departments = loadDepartments();
@@ -87,18 +88,36 @@ app.action(/^gate_(approve|reject):(\d+)$/, async ({ action, ack, body, client }
 
   if (!resolved) return;
 
+  const channelId =
+    "channel" in body && body.channel?.id ? body.channel.id : "";
+  const deptName = String(resolved.payload.department ?? "customer-service");
+
   if (decision === "approved") {
-    const channelId =
-      "channel" in body && body.channel?.id ? body.channel.id : "";
     await agentQueue.add("execute-approved-action", {
       kind: "execute-approved-action",
       taskId: resolved.task_id,
-      department: String(resolved.payload.department ?? "customer-service"),
+      department: deptName,
       channelId,
       gateId,
       actionCategory: resolved.action_category,
       payload: resolved.payload,
     });
+  } else {
+    await updateBoardItemStatus({ taskId: resolved.task_id, status: "in_progress" });
+    await syncBoardMarkdown(deptName);
+    await upsertTask({
+      taskId: resolved.task_id,
+      department: deptName,
+      channelId,
+      status: "running",
+    });
+    if (channelId) {
+      await client.chat.postMessage({
+        channel: channelId,
+        thread_ts: resolved.task_id,
+        text: `:arrows_counterclockwise: Gate #${gateId} rejected — task reopened (\`in_progress\`). Reply in this thread with what failed or needs adjustment.`,
+      });
+    }
   }
 
   if ("message" in body && body.message && "channel" in body && body.channel) {

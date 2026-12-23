@@ -703,6 +703,41 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
       if (payload.channelId) {
         await postThread(payload.channelId, payload.taskId, output);
       }
+
+      const dept = departments.get(payload.department);
+      if (result.exitCode !== 0) {
+        await getTicketProvider(dept).updateStatus({
+          department: payload.department,
+          taskId: payload.taskId,
+          status: "blocked",
+        });
+        await upsertTask({
+          taskId: payload.taskId,
+          department: payload.department,
+          channelId: payload.channelId,
+          status: "running",
+        });
+        await agentQueue.add("lead-task", {
+          kind: "lead-task",
+          taskId: payload.taskId,
+          department: payload.department,
+          channelId: payload.channelId,
+          userText: `Sandbox command failed (exit ${result.exitCode}): \`${spec.command}\`\n\nstdout:\n${result.stdout.slice(0, 1500)}\n\nstderr:\n${result.stderr.slice(0, 1500)}\n\nDiagnose this failure and either fix it via a new sandbox-exec or emit a handoffs ticket to the owning department.`,
+          requestedBy: "system:sandbox-failure",
+        });
+      } else {
+        await getTicketProvider(dept).updateStatus({
+          department: payload.department,
+          taskId: payload.taskId,
+          status: "done",
+        });
+        await upsertTask({
+          taskId: payload.taskId,
+          department: payload.department,
+          channelId: payload.channelId,
+          status: "done",
+        });
+      }
     }
     return;
   }
