@@ -363,6 +363,67 @@ async function formatContextPrompt(
   return sections.join("\n\n");
 }
 
+async function runCodeReviewLoop(params: {
+  dept: DepartmentConfig;
+  taskId: string;
+  channelId: string;
+  userText: string;
+  initialOutput: string;
+}): Promise<{ finalOutput: string; reviewSummary: string }> {
+  const reviewer = params.dept.model.reviewer;
+  const looksLikeCode =
+    /```(sandbox-exec|deploy-env)/i.test(params.initialOutput) ||
+    (params.dept.name === "development" && params.initialOutput.length > 800);
+
+  if (!reviewer || !looksLikeCode) {
+    return { finalOutput: params.initialOutput, reviewSummary: "" };
+  }
+
+  const maxIterations = Math.min(Math.max(params.dept.model.max_review_iterations ?? 10, 1), 20);
+  let currentOutput = params.initialOutput;
+  let lastReview = "";
+
+  for (let iter = 1; iter <= maxIterations; iter++) {
+    lastReview = await generateText({
+      model: reviewer,
+      taskId: params.taskId,
+      department: params.dept.name,
+      prompt: `You are a senior independent code reviewer (${reviewer}). Review the following engineering deliverable concisely for bugs, security risks, missing error handling, and testability. End with an exact line: "Verdict: APPROVE" or "Verdict: REQUEST CHANGES".\n\n${currentOutput.slice(0, 6000)}`,
+    });
+
+    const approved =
+      /Verdict:\s*APPROVE\b/i.test(lastReview) &&
+      !/REQUEST CHANGES/i.test(lastReview);
+
+    if (approved) {
+      return {
+        finalOutput: currentOutput,
+        reviewSummary: `:mag: *Cross-Model Code Review* (\`${reviewer}\` · passed on iteration ${iter}/${maxIterations})\n${lastReview.trim()}`,
+      };
+    }
+
+    if (iter < maxIterations) {
+      await postThread(
+        params.channelId,
+        params.taskId,
+        `:recycle: Review iteration ${iter}/${maxIterations} (\`${reviewer}\`): *REQUEST CHANGES* — sending back to *${params.dept.name}* to fix...`
+      );
+      const revised = await generateText({
+        model: params.dept.model.lead,
+        taskId: params.taskId,
+        department: params.dept.name,
+        prompt: `Original task:\n${params.userText}\n\nYour previous deliverable:\n${currentOutput.slice(0, 6000)}\n\nCode review feedback (iteration ${iter}/${maxIterations}):\n${lastReview}\n\nFix all valid review issues and output the COMPLETE updated deliverable in clean Markdown (preserving any updated \`sandbox-exec\`, \`deploy-env\`, \`html\`, and \`handoffs\` blocks).`,
+      });
+      if (revised.trim()) currentOutput = revised;
+    }
+  }
+
+  return {
+    finalOutput: currentOutput,
+    reviewSummary: `:warning: *Cross-Model Code Review* (\`${reviewer}\` · reached max ${maxIterations}/${maxIterations} iterations — human review needed)\n${lastReview.trim()}`,
+  };
+}
+
 async function finalizeTask(params: {
   dept: DepartmentConfig;
   taskId: string;
@@ -371,7 +432,15 @@ async function finalizeTask(params: {
   logDetails: string;
   finalSummary: string;
 }) {
-  let slackText = params.finalSummary;
+  const { finalOutput, reviewSummary } = await runCodeReviewLoop({
+    dept: params.dept,
+    taskId: params.taskId,
+    channelId: params.channelId,
+    userText: params.userText,
+    initialOutput: params.finalSummary,
+  });
+
+  let slackText = finalOutput;
   const htmlMatch = slackText.match(/```html\s*([\s\S]*?)```/i);
   if (htmlMatch?.[1]) {
     const artifactPath = saveHtmlArtifact({
@@ -443,27 +512,15 @@ async function finalizeTask(params: {
     }
   }
 
-  // Optional cross-model code review when reviewer model is configured
-  if (
-    params.dept.model.reviewer &&
-    (sandboxSpec || deploySpec || (params.dept.name === "development" && params.finalSummary.length > 800))
-  ) {
-    const review = await generateText({
-      model: params.dept.model.reviewer,
-      taskId: params.taskId,
-      department: params.dept.name,
-      prompt: `You are a senior independent code reviewer (${params.dept.model.reviewer}). Review the following engineering deliverable concisely for bugs, security risks, missing error handling, and testability. Output 3-6 bullet points and a verdict (APPROVE or REQUEST CHANGES).\n\n${params.finalSummary.slice(0, 6000)}`,
-    });
-    if (review.trim()) {
-      slackText += `\n\n:mag: *Cross-Model Code Review* (\`${params.dept.model.reviewer}\`)\n${review.trim()}`;
-    }
+  if (reviewSummary) {
+    slackText += `\n\n${reviewSummary}`;
   }
 
   writeLogbookEntry({
     department: params.dept.name,
     taskId: params.taskId,
     summary: params.userText.slice(0, 140),
-    details: params.logDetails,
+    details: `${params.logDetails}\n\n## Final Output\n${finalOutput}\n\n${reviewSummary}`,
   });
 
   await postThread(params.channelId, params.taskId, slackText);

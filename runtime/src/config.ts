@@ -65,6 +65,7 @@ export interface DepartmentConfig {
     lead: string;
     worker: string;
     reviewer?: string;
+    max_review_iterations?: number;
   };
   schedule?: Array<{ name: string; cron: string; skill: string }>;
   integrations?: {

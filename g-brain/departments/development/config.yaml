@@ -6,6 +6,7 @@ model:
   lead: "gemini-3.8-flash"
   worker: "gemini-3.8-flash"
   reviewer: "ollama:qwen2.5:7b"  # Cross-model code review ($0 local, falls back to flash-lite)
+  max_review_iterations: 10      # Hard cap on automated Dev <-> Reviewer fix cycles
 
 schedule:
   - name: daily-report
