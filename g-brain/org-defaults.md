@@ -41,3 +41,12 @@ When your output requires downstream work by another department, append a fenced
 - **Ticket / Issue Management (`TICKET_PROVIDER`)**: `postgres` (default local board), `jira`, `linear`, or `github`.
 - **Wiki / Knowledge Base (`WIKI_PROVIDER`)**: `gbrain` (default local Markdown), `confluence`, `notion`, or `outline`.
 
+## Product Quality Levels (L1–L4)
+- **Default**: `L2` (unless overridden by `DEFAULT_QUALITY_LEVEL=L3` or brownfield/prod repo detection).
+- **Auto-escalate to `L3`** whenever a task involves: **authentication/RBAC, payments/billing, PII/customer data, public/external launch, or brownfield production repos**.
+  - **L1 (Prototype/PoC)**: Happy-path works, basic smoke test (`exit 0`).
+  - **L2 (Internal MVP / UAT)**: Responsive UI (mobile + desktop), loading/empty/error states, input validation, DB persistence, API (`200`/`400`/`404`) + Playwright E2E on live UAT.
+  - **L3 (Production / Enterprise)**: L2 + accessibility (labels, focus, contrast), zero console errors, cross-model security review, structured logging, health checks, rollback notes, full `REQ-*` traceability.
+  - **L4 (Mission-Critical)**: L3 + WCAG AA audit, SAST/dependency scan, load/stress benchmarks, canary deploy verification.
+
+

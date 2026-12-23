@@ -315,8 +315,19 @@ async function formatContextPrompt(
         .join("\n")
     : "(no active board items)";
 
+  const envs = (await listEnvironments()).filter((e) => e.status === "active");
+  const hasProdOrBrownfield =
+    Boolean(ENV.targetRepoUrl) ||
+    envs.some((e) => e.env === "prod" || e.mode === "brownfield");
+  const baselineQuality = hasProdOrBrownfield ? "L3" : ENV.defaultQualityLevel;
+
   const sections = [
     `You are the ${dept.name} department agent. Mission: ${dept.mission}`,
+    `## EFFECTIVE QUALITY BASELINE\nBaseline: **${baselineQuality}**${
+      hasProdOrBrownfield
+        ? " (auto-escalated to L3 because a brownfield/production repo or prod environment is active)"
+        : " (escalate to L3 if task involves auth, payments, PII, or public launch)"
+    }`,
     ctx.orgDefaults ? `## ORG-WIDE PREFERENCES\n${ctx.orgDefaults}` : "",
     `## MUST REMEMBER\n${ctx.mustRemember || "(empty)"}`,
     `## LIVE AGILE BOARD\n${boardText}`,
@@ -338,7 +349,6 @@ async function formatContextPrompt(
   }
 
   if (dept.name === "development" || dept.name === "qa-testing") {
-    const envs = (await listEnvironments()).filter((e) => e.status === "active");
     if (envs.length > 0) {
       const envText = envs
         .map(

@@ -25,6 +25,8 @@ export const ENV = {
   gBrainDir: process.env.G_BRAIN_DIR ?? path.join(ROOT_DIR, "g-brain"),
   ticketProvider: (process.env.TICKET_PROVIDER ?? "postgres") as TicketProviderName,
   wikiProvider: (process.env.WIKI_PROVIDER ?? "gbrain") as WikiProviderName,
+  defaultQualityLevel: process.env.DEFAULT_QUALITY_LEVEL ?? "L2",
+  targetRepoUrl: process.env.TARGET_REPO_URL ?? "",
 };
 
 export type TicketProviderName = "postgres" | "jira" | "linear" | "github";

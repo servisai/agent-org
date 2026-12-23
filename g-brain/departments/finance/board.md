@@ -25,10 +25,10 @@
 - **[P1]** #1 what are the running costs for all departments? (`task:1797859115.699749`)
 
 ## Review
-- **[P1]** #56 whats the cost so far (`task:1798039162.198019`)
 - **[P1]** #22 is there a dashboard for the organization and the departments where i can see all information such as budget, tasks etc (`task:1797867233.289629`)
 
 ## Done
+- **[P1]** #56 whats the cost so far (`task:1798039162.198019`)
 - **[P1]** #39 whats the cost so far ? (`task:1797891773.777549`)
 - **[P1]** #42 always provide a total as the last row (`task:1797891773.777549`)
 - **[P1]** #41 whats the cost so far ? (`task:1797891773.777549`)
