@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Kanban Board - Human Oversight</title>
+  <style>
+    :root {
+      --bg-color: #0f172a;
+      --card-bg: #1e293b;
+      --border-color: #334155;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --p0-color: #ef4444;
+      --p1-color: #f59e0b;
+      --p2-color: #64748b;
+      --dept-badge: #0284c7;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    body {
+      background: var(--bg-color);
+      color: var(--text-main);
+      padding: 1.5rem;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1.25rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border-color);
+    }
+    h1 { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 0.5rem; }
+    .sync-badge {
+      font-size: 0.8rem;
+      color: #34d399;
+      background: rgba(52, 211, 153, 0.1);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+    }
+    .filters {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1.5rem;
+      overflow-x: auto;
+      padding-bottom: 0.25rem;
+    }
+    .filter-btn {
+      background: var(--card-bg);
+      color: var(--text-muted);
+      border: 1px solid var(--border-color);
+      padding: 0.4rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .filter-btn.active, .filter-btn:hover {
+      background: var(--accent);
+      color: #0f172a;
+      font-weight: 600;
+      border-color: var(--accent);
+    }
+    .board {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .board { grid-template-columns: 1fr; }
+    }
+    .column {
+      background: rgba(30, 41, 59, 0.5);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 1rem;
+      min-height: 480px;
+    }
+    .col-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 1rem;
+      padding-bottom: 0.5rem;
+      border-bottom: 2px solid var(--border-color);
+      font-size: 0.9rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .card-list { display: flex; flex-direction: column; gap: 0.75rem; }
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      padding: 0.85rem;
+      cursor: grab;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);
+    }
+    .card-meta {
+      display: flex;
+      gap: 0.4rem;
+      align-items: center;
+      margin-bottom: 0.5rem;
+      font-size: 0.75rem;
+    }
+    .badge {
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      font-weight: 600;
+      font-size: 0.7rem;
+    }
+    .badge-p0 { background: var(--p0-color); color: #fff; }
+    .badge-p1 { background: var(--p1-color); color: #000; }
+    .badge-p2 { background: var(--p2-color); color: #fff; }
+    .badge-dept { background: #0369a1; color: #e0f2fe; }
+    .card-title {
+      font-size: 0.875rem;
+      font-weight: 600;
+      margin-bottom: 0.35rem;
+      color: var(--text-main);
+    }
+    .card-desc {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      line-height: 1.35;
+      margin-bottom: 0.75rem;
+    }
+    .card-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 0.35rem;
+    }
+    .action-btn {
+      background: #334155;
+      color: #e2e8f0;
+      border: none;
+      font-size: 0.72rem;
+      padding: 0.25rem 0.55rem;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .action-btn:hover { background: #475569; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🤖 Agent Oversight Kanban</h1>
+    <div class="sync-badge">● Live Polling (5s)</div>
+  </header>
+
+  <div class="filters">
+    <button class="filter-btn active" onclick="filterDept('all')">All Departments</button>
+    <button class="filter-btn" onclick="filterDept('product-management')">Product Management</button>
+    <button class="filter-btn" onclick="filterDept('development')">Development</button>
+    <button class="filter-btn" onclick="filterDept('qa-testing')">QA Testing</button>
+    <button class="filter-btn" onclick="filterDept('finance')">Finance</button>
+  </div>
+
+  <div class="board">
+    <!-- TO DO -->
+    <div class="column">
+      <div class="col-header">
+        <span>To Do</span>
+        <span id="count-todo">2</span>
+      </div>
+      <div class="card-list" id="col-todo">
+        <div class="card" data-dept="qa-testing">
+          <div class="card-meta">
+            <span class="badge badge-p1">p1</span>
+            <span class="badge badge-dept">qa-testing</span>
+            <span style="color: var(--text-muted);">#51</span>
+          </div>
+          <div class="card-title">End-to-End Test Suite for Kanban Board</div>
+          <div class="card-desc">Verify polling updates, department filter, and state transitions against PostgreSQL.</div>
+          <div class="card-actions">
+            <button class="action-btn" onclick="moveCard(this, 'in_progress')">Start →</button>
+          </div>
+        </div>
+        <div class="card" data-dept="finance">
+          <div class="card-meta">
+            <span class="badge badge-p2">p2</span>
+            <span class="badge badge-dept">finance</span>
+            <span style="color: var(--text-muted);">#52</span>
+          </div>
+          <div class="card-title">Weekly LLM Token Burn Audit</div>
+          <div class="card-desc">Aggregate Gemini 3.5 vs local Ollama usage metrics from runtime logs.</div>
+          <div class="card-actions">
+            <button class="action-btn" onclick="moveCard(this, 'in_progress')">Start →</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- IN PROGRESS -->
+    <div class="column">
+      <div class="col-header">
+        <span>In Progress</span>
+        <span id="count-inprogress">1</span>
+      </div>
+      <div class="card-list" id="col-in-progress">
+        <div class="card" data-dept="development">
+          <div class="card-meta">
+            <span class="badge badge-p1">p1</span>
+            <span class="badge badge-dept">development</span>
+            <span style="color: var(--text-muted);">#50</span>
+          </div>
+          <div class="card-title">Build FastAPI Kanban API & Postgres Board Items Sync</div>
+          <div class="card-desc">Implement GET /api/board-items and PATCH /api/board-items/{id} backed by postgres.</div>
+          <div class="card-actions">
+            <button class="action-btn" onclick="moveCard(this, 'todo')">← To Do</button>
+            <button class="action-btn" onclick="moveCard(this, 'done')">Done ✓</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DONE -->
+    <div class="column">
+      <div class="col-header">
+        <span>Done</span>
+        <span id="count-done">2</span>
+      </div>
+      <div class="card-list" id="col-done">
+        <div class="card" data-dept="product-management">
+          <div class="card-meta">
+            <span class="badge badge-p1">p1</span>
+            <span class="badge badge-dept">product-management</span>
+            <span style="color: var(--text-muted);">#44</span>
+          </div>
+          <div class="card-title">Competitor & Open Source Market Research</div>
+          <div class="card-desc">Synthesized comparative landscape for agent swarm architectures.</div>
+          <div class="card-actions">
+            <button class="action-btn" onclick="moveCard(this, 'in_progress')">↺ Reopen</button>
+          </div>
+        </div>
+        <div class="card" data-dept="development">
+          <div class="card-meta">
+            <span class="badge badge-p1">p1</span>
+            <span class="badge badge-dept">development</span>
+            <span style="color: var(--text-muted);">#48</span>
+          </div>
+          <div class="card-title">Configure Web Server LAN IP Binding</div>
+          <div class="card-desc">Server bound to 192.168.86.165:3100 for local network access.</div>
+          <div class="card-actions">
+            <button class="action-btn" onclick="moveCard(this, 'in_progress')">↺ Reopen</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function filterDept(dept) {
+      document.querySelectorAll('.filter-btn').forEach(btn => btn.classList.remove('active'));
+      event.target.classList.add('active');
+      document.querySelectorAll('.card').forEach(card => {
+        if (dept === 'all' || card.getAttribute('data-dept') === dept) {
+          card.style.display = 'block';
+        } else {
+          card.style.display = 'none';
+        }
+      });
+    }
+    function moveCard(btn, targetCol) {
+      const card = btn.closest('.card');
+      const colMap = {
+        'todo': document.getElementById('col-todo'),
+        'in_progress': document.getElementById('col-in-progress'),
+        'done': document.getElementById('col-done')
+      };
+      colMap[targetCol].appendChild(card);
+    }
+  </script>
+</body>
+</html>

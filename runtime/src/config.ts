@@ -23,7 +23,12 @@ export const ENV = {
   publicBaseUrl: process.env.PUBLIC_BASE_URL ?? "",
   geminiApiKey: process.env.GEMINI_API_KEY ?? "",
   gBrainDir: process.env.G_BRAIN_DIR ?? path.join(ROOT_DIR, "g-brain"),
+  ticketProvider: (process.env.TICKET_PROVIDER ?? "postgres") as TicketProviderName,
+  wikiProvider: (process.env.WIKI_PROVIDER ?? "gbrain") as WikiProviderName,
 };
+
+export type TicketProviderName = "postgres" | "jira" | "linear" | "github";
+export type WikiProviderName = "gbrain" | "confluence" | "notion" | "outline";
 
 /** Detect the host's primary non-internal IPv4 address on the Wi-Fi / LAN. */
 export function getHostLanIp(): string {
@@ -59,6 +64,10 @@ export interface DepartmentConfig {
     worker: string;
   };
   schedule?: Array<{ name: string; cron: string; skill: string }>;
+  integrations?: {
+    ticket_provider?: TicketProviderName;
+    wiki_provider?: WikiProviderName;
+  };
   trust_gates: {
     save_lesson: TrustPolicy;
     routine_task: TrustPolicy;

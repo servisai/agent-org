@@ -2,7 +2,7 @@ import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import { App } from "@slack/bolt";
 import { Job, Worker } from "bullmq";
-import { buildDailyReport, syncBoardMarkdown } from "./board.js";
+import { buildDailyReport } from "./board.js";
 import {
   loadDepartmentContext,
   saveHtmlArtifact,
@@ -12,14 +12,14 @@ import {
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
-  createBoardItem,
   getDailyTokenSummary,
   getOrgCostBreakdown,
   listBoardItems,
   recordTokenUsage,
-  updateBoardItemStatus,
   upsertTask,
 } from "./db.js";
+import { getTicketProvider } from "./integrations/tickets.js";
+import { getWikiProvider } from "./integrations/wiki.js";
 import {
   AGENT_QUEUE_NAME,
   agentQueue,
@@ -440,6 +440,7 @@ async function finalizeTask(params: {
     });
   }
 
+  const ticketProvider = getTicketProvider(params.dept);
   if (params.dept.trust_gates.routine_task === "human_yes") {
     const gateId = await createApprovalGate({
       taskId: params.taskId,
@@ -449,8 +450,11 @@ async function finalizeTask(params: {
         summary: params.finalSummary.slice(0, 500),
       },
     });
-    await updateBoardItemStatus({ taskId: params.taskId, status: "review" });
-    await syncBoardMarkdown(params.dept.name);
+    await ticketProvider.updateStatus({
+      department: params.dept.name,
+      taskId: params.taskId,
+      status: "review",
+    });
     await upsertTask({
       taskId: params.taskId,
       department: params.dept.name,
@@ -465,8 +469,11 @@ async function finalizeTask(params: {
       preview: "Approve to mark this task *Done* on the Agile board.",
     });
   } else {
-    await updateBoardItemStatus({ taskId: params.taskId, status: "done" });
-    await syncBoardMarkdown(params.dept.name);
+    await ticketProvider.updateStatus({
+      department: params.dept.name,
+      taskId: params.taskId,
+      status: "done",
+    });
     await upsertTask({
       taskId: params.taskId,
       department: params.dept.name,
@@ -487,14 +494,20 @@ async function handleLeadTask(payload: LeadTaskPayload) {
     status: "running",
   });
 
-  await createBoardItem({
+  const ticketProvider = getTicketProvider(dept);
+  const ticketRef = await ticketProvider.createTicket({
     department: payload.department,
     taskId: payload.taskId,
     title: payload.userText.slice(0, 120),
     description: payload.userText,
-    status: "in_progress",
   });
-  await syncBoardMarkdown(payload.department);
+  if (ticketRef.url) {
+    await postThread(
+      payload.channelId,
+      payload.taskId,
+      `:ticket: Tracked in *${ticketRef.provider}* (${ticketRef.externalId ?? "ticket"}): ${ticketRef.url}`
+    );
+  }
 
   const ctx = await loadDepartmentContext(payload.department, payload.userText);
   const systemPrompt = await formatContextPrompt(dept, ctx);
@@ -694,8 +707,30 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
     return;
   }
 
-  await updateBoardItemStatus({ taskId: payload.taskId, status: "done" });
-  await syncBoardMarkdown(payload.department);
+  if (payload.actionCategory === "publish_external") {
+    const dept = departments.get(payload.department);
+    const wiki = getWikiProvider(dept);
+    const res = await wiki.publishPage({
+      department: payload.department,
+      slug: String(payload.payload.slug ?? payload.taskId),
+      title: String(payload.payload.title ?? `Task ${payload.taskId}`),
+      markdown: String(payload.payload.summary ?? ""),
+    });
+    if (payload.channelId) {
+      await postThread(
+        payload.channelId,
+        payload.taskId,
+        `:books: Published to *${res.provider}*: ${res.location}`
+      );
+    }
+  }
+
+  const dept = departments.get(payload.department);
+  await getTicketProvider(dept).updateStatus({
+    department: payload.department,
+    taskId: payload.taskId,
+    status: "done",
+  });
   await upsertTask({
     taskId: payload.taskId,
     department: payload.department,

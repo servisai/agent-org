@@ -35,3 +35,8 @@ When your output requires downstream work by another department, append a fenced
 - Use `gemini-3.5-flash-lite` for Finance and Customer Service.
 - Use local `ollama:qwen2.5:7b` (`$0`) for routine worker subtasks where appropriate (with `gemini-3.5-flash-lite` fallback).
 - Reserve `gemini-3.8-flash` / `pro` for Product Management PRDs and Development coding.
+
+## Configurable Integrations (Per-Org `.env` or Per-Dept `config.yaml`)
+- **Ticket / Issue Management (`TICKET_PROVIDER`)**: `postgres` (default local board), `jira`, `linear`, or `github`.
+- **Wiki / Knowledge Base (`WIKI_PROVIDER`)**: `gbrain` (default local Markdown), `confluence`, `notion`, or `outline`.
+
