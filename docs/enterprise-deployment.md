@@ -1,0 +1,66 @@
+# Enterprise Deployment & Delivery Guide
+
+`agent-org` separates **two** lifecycles:
+1. **The `agent-org` Control Plane** (Slack bot, BullMQ workers, `g-brain`, Postgres/`pgvector`, Redis) — deployed once per organization.
+2. **Products built by the departments** — promoted through **Dev Sandbox → Persistent UAT → Production**.
+
+---
+
+## 1. Environment Promotion Flow
+
+```mermaid
+flowchart LR
+    PM["Product Mgmt\nPRD + Wireframes"] -->|"Approve Handoff"| DEV["Development\nsandbox-exec + Code Review"]
+    DEV -->|"Approve UAT"| UAT["Persistent UAT\nQA + Business Users"]
+    UAT -->|"QA Pass + Sign-off"| PROD["Production\nGreenfield or Brownfield"]
+```
+
+- **Dev Sandbox (`sandbox_exec`)**: Ephemeral Docker container (`--rm`, `--memory=512m`, `--cpus=1`) for staging code, building, and running unit/smoke tests. Non-zero exit codes automatically mark the board card `blocked` and trigger a diagnosis/handoff loop.
+- **Persistent UAT (`deploy_uat`)**: Long-lived environment tracked in the Postgres `environments` table (`url`, `git_branch`, `git_sha`, `pr_url`, `expires_at`). Active UAT URLs are automatically injected into `development` and `qa-testing` prompts.
+- **Production (`promote_prod`)**: Human-gated promotion after QA and business UAT sign-off.
+
+---
+
+## 2. Greenfield vs. Brownfield
+
+### Greenfield (New Apps)
+1. `development` stages code + `Dockerfile` + `docker-compose.yml` in `sandbox-exec`.
+2. On **Approve** for `deploy_uat` (`"mode": "greenfield"`), `runtime/src/deploy.ts` copies the workspace to `deployments/<app>/<env>/` and starts a persistent stack (`docker-compose -p uat-<app> up -d --build`).
+3. QA and business users test the live LAN/staging URL; once approved, `promote_prod` deploys the same verified artifact to Prod.
+
+### Brownfield (Existing Enterprise Repos & CI/CD)
+`agent-org` integrates with your existing Git repo and CI/CD pipeline instead of replacing them.
+
+#### Prerequisites (`.env` on the Worker Host)
+```env
+TARGET_REPO_URL=git@github.com:org/repo.git
+UAT_DEPLOY_WEBHOOK_URL=https://ci.example.com/hooks/deploy-uat
+PROD_PROMOTE_WEBHOOK_URL=https://ci.example.com/hooks/promote-prod
+```
+- `git` credentials (SSH key or PAT) and optionally `gh` CLI (`gh auth login`) must be configured on the worker host.
+
+#### Execution Flow on **Approve** (`"mode": "brownfield"`)
+1. **Clone / Fetch**: Clones `TARGET_REPO_URL` into `workspaces/repos/<appName>` (or fetches `origin`).
+2. **Feature Branch**: Checks out `agent/<taskId>` (or `spec.branch`).
+3. **Stage, Commit & Push**: Writes `spec.files` into the repo (with path-traversal checks), commits (`feat(<appName>): task <taskId>`), and pushes to `origin`.
+4. **Open PR**: Runs `gh pr create --fill --head <branch>` (if `gh` is available).
+5. **Trigger CI/CD Webhook**: Sends `POST` with `{ appName, env, branch, gitSha, prUrl }` to `UAT_DEPLOY_WEBHOOK_URL` (or `PROD_PROMOTE_WEBHOOK_URL`) and reads `{ url }` from the response.
+6. **Register & Notify**: Upserts the record in Postgres `environments` and posts the commit, PR, and UAT URL to Slack so `qa-testing` can verify the live UAT environment.
+
+*(Note: Currently `deployBrownfield()` commits files provided in `deploy-env.files` rather than copying `workspaces/development/<taskId>/`.)*
+
+---
+
+## 3. Cross-Model Code Review & Failure Loops
+
+- **Cross-Model Review**: Set `model.reviewer` in `g-brain/departments/development/config.yaml` (e.g. `ollama:qwen2.5:7b` for `$0` local review). Whenever `development` outputs code (`sandbox-exec`, `deploy-env`, or >800 chars), an independent review is appended to the Slack thread.
+- **No-Fake-Pass Guardrail**: `qa-testing` must label checks `[ ] Pending sandbox execution` until `sandbox-exec` returns `exitCode: 0`.
+- **Rejection Loop**: Clicking **Reject** on any gate moves the Agile board card back to `in_progress` and prompts in-thread for corrections.
+
+---
+
+## 4. Configurable Ticket & Wiki Integrations
+
+Configure org-wide in `.env` or per-department under `integrations:` in `config.yaml`:
+- **Tickets (`TICKET_PROVIDER`)**: `postgres` (default), `jira`, `linear`, `github`.
+- **Wiki (`WIKI_PROVIDER`)**: `gbrain` (default), `confluence`, `notion`, `outline`.
