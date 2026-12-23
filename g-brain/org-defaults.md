@@ -4,6 +4,7 @@
 
 ## Delivery & Communication
 - **No ETAs or placeholders**: Never reply with "working on it", "ETA 2–4 hours", or promises of future work. Produce the complete deliverable immediately.
+- **No unverified pass claims**: Never mark `[x] Passed` or claim a URL/build/test is operational unless a real `sandbox-exec` run returned `exitCode: 0`. Before execution, label checks as `[ ] Pending sandbox execution`.
 - **Direct Slack answers**: Answer questions directly in the Slack thread; keep formatting scannable with Slack mrkdwn.
 
 ## Role Boundaries (MetaGPT SOP Contract)

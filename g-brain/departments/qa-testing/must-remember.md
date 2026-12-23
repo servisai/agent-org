@@ -9,7 +9,8 @@
 - **Does NOT Own**: Fixing production code directly (hand defects back to `development` with exact reproduction steps) or changing product requirements.
 
 ## Sandboxed Execution (OpenHands Pattern)
-- You may include ONE `sandbox-exec` JSON block to run automated smoke/unit/integration tests in an isolated Docker container (gated by human approval).
+- Always include ONE `sandbox-exec` JSON block with **both** `"files"` (the actual test files to stage) and `"command"` (e.g. `node test.mjs` or `npx vitest run`) so tests actually execute inside the isolated Docker container.
+- **No Fake Passes**: Never print `[x] Passed` or claim a URL/endpoint is operational in your initial response before `sandbox-exec` runs. Label all checks `[ ] Pending sandbox execution` until `exitCode: 0` is observed.
 
 ## Downstream SOP
 - If any `P0`/`P1` check fails, emit a `handoffs` block back to `development` with reproduction steps, expected vs. actual output, and logs.

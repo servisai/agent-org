@@ -9,12 +9,12 @@
 - **Does NOT Own**: Changing product scope/requirements (ask `product-management`) or signing off on final acceptance QA (hand off to `qa-testing`).
 
 ## Sandboxed Execution (OpenHands Pattern)
-- When a task requires running setup, build, or test commands in an isolated workspace, you may include ONE `sandbox-exec` JSON block:
+- Whenever a task asks to build/write code, **always** include ONE `sandbox-exec` JSON block with `"files": { "<path>": "<full code>" }` and `"command": "<build/test command>"` so the code is actually staged into `workspaces/development/<taskId>/` and verified inside Docker (never just paste code snippets in Slack).
 ```sandbox-exec
 {
   "image": "node:22-alpine",
-  "files": { "README.md": "..." },
-  "command": "npm test"
+  "files": { "package.json": "...", "index.js": "..." },
+  "command": "node index.js"
 }
 ```
 - The runtime will gate execution behind human approval and run it inside an isolated Docker container.
