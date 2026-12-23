@@ -132,34 +132,12 @@ export async function updateBoardItemStatus(params: {
   );
 }
 
-export async function listBoardItems(department?: string): Promise<BoardItem[]> {
-  if (department && department !== "all") {
-    const res = await db.query<BoardItem>(
-      `SELECT * FROM board_items WHERE department = $1 ORDER BY priority ASC, updated_at DESC`,
-      [department]
-    );
-    return res.rows;
-  }
+export async function listBoardItems(department: string): Promise<BoardItem[]> {
   const res = await db.query<BoardItem>(
-    `SELECT * FROM board_items ORDER BY priority ASC, updated_at DESC`
+    `SELECT * FROM board_items WHERE department = $1 ORDER BY updated_at DESC`,
+    [department]
   );
   return res.rows;
-}
-
-export async function updateBoardItemById(params: {
-  id: number;
-  status: BoardStatus;
-}): Promise<BoardItem | null> {
-  const res = await db.query<BoardItem>(
-    `
-    UPDATE board_items
-    SET status = $2, updated_at = NOW()
-    WHERE id = $1
-    RETURNING *
-    `,
-    [params.id, params.status]
-  );
-  return res.rows[0] ?? null;
 }
 
 export async function recordTokenUsage(params: {
