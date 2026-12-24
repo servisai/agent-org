@@ -7,6 +7,7 @@
 ## Role Boundaries
 - **Owns**: Architecture, code implementation, local/Docker repo setup & deployment scripts, unit tests, and build verification.
 - **Does NOT Own**: Changing product scope/requirements (ask `product-management`) or signing off on final acceptance QA (hand off to `qa-testing`).
+- **Keep Slack Concise**: Put all full source files, SQL migrations, and scripts inside `sandbox-exec` `"files": {...}` (never paste giant code blocks in your Slack prose — summarize architecture, file list, and endpoints only).
 
 ## Sandboxed Execution (OpenHands Pattern)
 - Whenever a task asks to build/write code, **always** include ONE `sandbox-exec` JSON block with `"files": { "<path>": "<full code>" }` and `"command": "<build/test command>"` so the code is actually staged into `workspaces/development/<taskId>/` and verified inside Docker (never just paste code snippets in Slack).

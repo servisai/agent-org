@@ -516,6 +516,17 @@ async function finalizeTask(params: {
     slackText += `\n\n${reviewSummary}`;
   }
 
+  // Collapse large raw code blocks (>15 lines) in Slack; full output stays in logbook/
+  slackText = slackText.replace(
+    /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g,
+    (full, lang: string, body: string) => {
+      const lineCount = body.split("\n").length;
+      if (lineCount <= 15) return full;
+      const label = lang ? `\`${lang}\`` : "code";
+      return `_[${label} block (${lineCount} lines) omitted from Slack — saved in logbook]_`;
+    }
+  );
+
   writeLogbookEntry({
     department: params.dept.name,
     taskId: params.taskId,
