@@ -26,11 +26,17 @@ export const ENV = {
   ticketProvider: (process.env.TICKET_PROVIDER ?? "postgres") as TicketProviderName,
   wikiProvider: (process.env.WIKI_PROVIDER ?? "gbrain") as WikiProviderName,
   defaultQualityLevel: process.env.DEFAULT_QUALITY_LEVEL ?? "L2",
+  gitProvider: (process.env.GIT_PROVIDER ?? "github") as GitProviderName,
   targetRepoUrl: process.env.TARGET_REPO_URL ?? "",
+  gitBaseBranch: process.env.GIT_BASE_BRANCH ?? "main",
+  gitToken: process.env.GIT_TOKEN ?? "",
+  gitAuthorName: process.env.GIT_AUTHOR_NAME ?? "Agent Org Bot",
+  gitAuthorEmail: process.env.GIT_AUTHOR_EMAIL ?? "agent-bot@example.com",
 };
 
 export type TicketProviderName = "postgres" | "jira" | "linear" | "github";
 export type WikiProviderName = "gbrain" | "confluence" | "notion" | "outline";
+export type GitProviderName = "github" | "gitlab" | "bitbucket" | "generic";
 
 /** Detect the host's primary non-internal IPv4 address on the Wi-Fi / LAN. */
 export function getHostLanIp(): string {

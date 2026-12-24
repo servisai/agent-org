@@ -29,15 +29,34 @@ flowchart LR
 3. QA and business users test the live LAN/staging URL; once approved, `promote_prod` deploys the same verified artifact to Prod.
 
 ### Brownfield (Existing Enterprise Repos & CI/CD)
-`agent-org` integrates with your existing Git repo and CI/CD pipeline instead of replacing them.
+`agent-org` integrates with your existing Git repo (`github`, `gitlab`, `bitbucket`, or `generic`) and CI/CD pipeline instead of replacing them.
 
-#### Prerequisites (`.env` on the Worker Host)
-```env
-TARGET_REPO_URL=git@github.com:org/repo.git
-UAT_DEPLOY_WEBHOOK_URL=https://ci.example.com/hooks/deploy-uat
-PROD_PROMOTE_WEBHOOK_URL=https://ci.example.com/hooks/promote-prod
-```
-- `git` credentials (SSH key or PAT) and optionally `gh` CLI (`gh auth login`) must be configured on the worker host.
+#### Step-by-Step Repository & Auth Setup (in `.env` on the Worker Host)
+
+1. **Choose your Git provider & target repo** in `/path/to/agent-org/.env`:
+   ```env
+   GIT_PROVIDER=github          # github | gitlab | bitbucket | generic
+   TARGET_REPO_URL=https://github.com/your-org/your-product.git
+   GIT_BASE_BRANCH=main
+   GIT_AUTHOR_NAME=Agent Org Bot
+   GIT_AUTHOR_EMAIL=agent-bot@your-company.com
+   ```
+2. **Configure Authentication** (pick **one** method):
+   - **Option A — HTTPS + Token (Recommended for GitHub / GitLab / Bitbucket)**:
+     - **GitHub**: Create a Fine-Grained Personal Access Token (Permissions: `Contents: Read & Write`, `Pull requests: Read & Write`) and set `GIT_TOKEN=github_pat_...`.
+     - **GitLab**: Create a Project/Group Access Token (`api`, `write_repository` scopes) and set `GIT_TOKEN=glpat-...`.
+     - **Bitbucket**: Create a Repository/Workspace Access Token (`repository:write`, `pullrequest:write`) and set `GIT_TOKEN=...`.
+     - `deploy.ts` passes `GIT_TOKEN` via `http.extraHeader` at runtime (never saved into `.git/config`) and uses the provider's REST API to open PRs/MRs automatically.
+   - **Option B — SSH Deploy Key (Works for any Git host including self-hosted)**:
+     - Generate a deploy key on the worker host: `ssh-keygen -t ed25519 -C "agent-org-deploy" -f ~/.ssh/id_ed25519_agent`
+     - Add `~/.ssh/id_ed25519_agent.pub` to your repo's **Deploy Keys** (with write access).
+     - Set `TARGET_REPO_URL=git@github.com:your-org/your-product.git` and leave `GIT_TOKEN=` empty.
+     - *(For GitHub PRs over SSH, also run `brew install gh && gh auth login` on the worker host.)*
+3. **Optional CI/CD Webhooks**:
+   ```env
+   UAT_DEPLOY_WEBHOOK_URL=https://ci.example.com/hooks/deploy-uat
+   PROD_PROMOTE_WEBHOOK_URL=https://ci.example.com/hooks/promote-prod
+   ```
 
 #### Execution Flow on **Approve** (`"mode": "brownfield"`)
 1. **Clone / Fetch**: Clones `TARGET_REPO_URL` into `workspaces/repos/<appName>` (or fetches `origin`).
