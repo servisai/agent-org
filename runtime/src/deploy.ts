@@ -148,18 +148,28 @@ async function deployBrownfield(params: {
     }
 
     await execFileAsync("git", ["checkout", "-B", branch], { cwd: repoDir });
+
+    // Copy verified Dev sandbox workspace files into the target repo (excluding node_modules/.git)
+    const safeTaskId = params.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const devWorkspace = path.resolve(ROOT_DIR, "workspaces", "development", safeTaskId);
+    if (fs.existsSync(devWorkspace)) {
+      fs.cpSync(devWorkspace, repoDir, {
+        recursive: true,
+        filter: (src) => !src.includes(`${path.sep}node_modules`) && !src.includes(`${path.sep}.git`),
+      });
+    }
+
     if (params.files) stageFiles(repoDir, params.files);
 
     await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
     const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain"], {
       cwd: repoDir,
     });
+    const commitMsg =
+      params.commitMessage ??
+      `feat(${params.appName}): ${params.appName} [task:${params.taskId}]`;
     if (statusOut.trim()) {
-      await execFileAsync(
-        "git",
-        ["commit", "-m", params.commitMessage ?? `feat(${params.appName}): task ${params.taskId}`],
-        { cwd: repoDir }
-      );
+      await execFileAsync("git", ["commit", "-m", commitMsg], { cwd: repoDir });
       await execFileAsync("git", ["push", "-u", "origin", branch], {
         cwd: repoDir,
         timeout: 60_000,
@@ -175,7 +185,16 @@ async function deployBrownfield(params: {
     try {
       const { stdout: prOut } = await execFileAsync(
         "gh",
-        ["pr", "create", "--fill", "--head", branch],
+        [
+          "pr",
+          "create",
+          "--title",
+          commitMsg,
+          "--body",
+          `Automated PR for \`${params.appName}\`.\n\n- **Task ID**: \`${params.taskId}\`\n- **Branch**: \`${branch}\`\n- **Commit**: \`${gitSha}\``,
+          "--head",
+          branch,
+        ],
         { cwd: repoDir, timeout: 30_000 }
       );
       prUrl = prOut.trim();
@@ -237,7 +256,8 @@ export async function runDeploy(params: {
   spec: DeploySpec;
 }): Promise<DeployResult> {
   const appName = safeAppName(params.spec.appName);
-  const mode = params.spec.mode ?? "greenfield";
+  const mode =
+    params.spec.mode ?? (process.env.TARGET_REPO_URL ? "brownfield" : "greenfield");
   const ttlHours = params.spec.ttlHours ?? 72;
 
   if (mode === "brownfield") {

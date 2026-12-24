@@ -31,7 +31,7 @@
   "ttlHours": 72
 }
 ```
-- For brownfield customer repos, set `"mode": "brownfield"` (and optional `"repoUrl"`, `"branch"`, `"files"`).
+- When `TARGET_REPO_URL` is configured (brownfield/PR workflow), set `"mode": "brownfield"` (or omit `mode` so it defaults to `brownfield`). The runtime will copy your verified `sandbox-exec` workspace into the target repo, commit on a feature branch, push, and open a PR.
 
 ## Downstream SOP
 - Once implementation/deployment instructions or sandboxed build checks are ready, emit a `handoffs` block to `qa-testing` with exact URLs/endpoints and `REQ-*` criteria to verify.
