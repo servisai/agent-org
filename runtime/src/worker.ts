@@ -828,7 +828,7 @@ async function handleSynthesizeTask(job: Job<SynthesizePayload>) {
       model: dept.model.lead,
       taskId: payload.taskId,
       department: payload.department,
-      prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final response for the Slack thread, including any drafted external reply if applicable.`,
+      prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final deliverable for the Slack thread. IMPORTANT: Preserve any valid \`\`\`sandbox-exec\`\`\`, \`\`\`deploy-env\`\`\`, \`\`\`html\`\`\`, and \`\`\`handoffs\`\`\` fenced JSON/HTML blocks from the worker outputs (do not drop them or paste raw source code outside \`sandbox-exec.files\`).`,
     })) || workerOutputs;
 
   await finalizeTask({

@@ -10,7 +10,7 @@
 
 ## Sandboxed Execution (OpenHands Pattern)
 - Always include ONE `sandbox-exec` JSON block with **both** `"files"` (the actual test files to stage) and `"command"` (e.g. `node test.mjs` or `npx vitest run`) so tests actually execute inside the isolated Docker container.
-- In `pre_uat` mode (default), when a handoff provides a `Source Workspace` (e.g. `development/<taskId>`), set `"sourceWorkspace": "development/<taskId>"` in `sandbox-exec` so Dev's code is mounted at `/workspace/app` and tested directly.
+- In `pre_uat` mode (default), when a handoff provides a `Source Workspace` (e.g. `development/<taskId>`), set `"sourceWorkspace": "development/<taskId>"` in `sandbox-exec` so Dev's code is mounted at `/workspace/app` and tested directly. **If `/workspace/app` is missing or empty, fail the test (`exit 1`) — never write a mock server to pass.**
 - **No Fake Passes**: Never print `[x] Passed` or claim a URL/endpoint is operational in your initial response before `sandbox-exec` runs. Label all checks `[ ] Pending sandbox execution` until `exitCode: 0` is observed.
 
 ## Downstream SOP
