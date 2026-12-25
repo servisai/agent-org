@@ -30,6 +30,7 @@ export const ENV = {
   targetRepoUrl: process.env.TARGET_REPO_URL ?? "",
   gitBaseBranch: process.env.GIT_BASE_BRANCH ?? "main",
   gitToken: process.env.GIT_TOKEN ?? "",
+  gitOrg: process.env.GIT_ORG ?? "",
   gitAuthorName: process.env.GIT_AUTHOR_NAME ?? "Agent Org Bot",
   gitAuthorEmail: process.env.GIT_AUTHOR_EMAIL ?? "agent-bot@example.com",
   qaWorkflowMode: (process.env.QA_WORKFLOW_MODE ?? "pre_uat") as QaWorkflowMode,
