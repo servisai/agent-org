@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg-page: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-column: #f1f5f9;
+      --border-subtle: #e2e8f0;
+      --border-card: #cbd5e1;
+      --text-main: #0f172a;
+      --text-muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --badge-p0-bg: #fee2e2;
+      --badge-p0-text: #b91c1c;
+      --badge-p1-bg: #fef3c7;
+      --badge-p1-text: #b45309;
+      --badge-p2-bg: #e0f2fe;
+      --badge-p2-text: #0369a1;
+      --badge-dept-bg: #ede9fe;
+      --badge-dept-text: #6d28d9;
+      --radius: 8px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    body { background-color: var(--bg-page); color: var(--text-main); line-height: 1.5; padding: 24px; }
+    
+    /* Top Header */
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border-subtle); }
+    .header-left { display: flex; align-items: center; gap: 12px; }
+    .logo-badge { background: #0f172a; color: #fff; font-weight: 700; font-size: 14px; padding: 6px 10px; border-radius: var(--radius); }
+    h1 { font-size: 20px; font-weight: 700; color: var(--text-main); }
+    .subtitle { font-size: 13px; color: var(--text-muted); }
+
+    .header-actions { display: flex; gap: 12px; align-items: center; }
+    .search-input { padding: 8px 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius); font-size: 13px; width: 220px; outline: none; background: #fff; }
+    .search-input:focus { border-color: var(--primary); ring: 2px solid #bfdbfe; }
+    .btn { padding: 8px 14px; border-radius: var(--radius); font-size: 13px; font-weight: 600; cursor: pointer; border: 1px solid transparent; transition: all 0.15s ease; }
+    .btn-secondary { background: #fff; border-color: var(--border-subtle); color: var(--text-main); }
+    .btn-secondary:hover { background: #f8fafc; border-color: var(--border-card); }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+
+    /* Board Columns */
+    .kanban-grid { display: grid; grid-template-columns: repeat(5, minmax(240px, 1fr)); gap: 16px; overflow-x: auto; padding-bottom: 16px; }
+    .column { background: var(--bg-column); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; min-height: 520px; border: 1px solid var(--border-subtle); }
+    .column-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; padding: 4px 6px; }
+    .column-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
+    .column-count { background: #e2e8f0; font-size: 11px; padding: 2px 7px; border-radius: 12px; color: var(--text-main); }
+
+    /* Card Styling */
+    .card-list { display: flex; flex-direction: column; gap: 10px; flex-grow: 1; }
+    .kanban-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius); padding: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); cursor: pointer; transition: transform 0.1s ease, box-shadow 0.1s ease; }
+    .kanban-card:hover { transform: translateY(-2px); box-shadow: 0 4px 6px -1px rgba(0,0,0,0.08); border-color: var(--border-card); }
+    .card-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .card-id { font-size: 11px; font-weight: 700; color: var(--text-muted); }
+    .badge { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; display: inline-block; }
+    .badge-p0 { background: var(--badge-p0-bg); color: var(--badge-p0-text); }
+    .badge-p1 { background: var(--badge-p1-bg); color: var(--badge-p1-text); }
+    .badge-p2 { background: var(--badge-p2-bg); color: var(--badge-p2-text); }
+    .badge-dept { background: var(--badge-dept-bg); color: var(--badge-dept-text); }
+
+    .card-title { font-size: 13px; font-weight: 600; color: var(--text-main); line-height: 1.4; margin-bottom: 10px; }
+    .card-footer { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); border-top: 1px solid #f1f5f9; padding-top: 8px; }
+
+    /* Detail Drawer/Modal */
+    .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(15, 23, 42, 0.4); backdrop-filter: blur(2px); z-index: 100; justify-content: flex-end; }
+    .modal-overlay.active { display: flex; }
+    .modal-panel { background: #fff; width: 440px; height: 100%; padding: 28px; box-shadow: -4px 0 16px rgba(0,0,0,0.1); display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+    .modal-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-subtle); padding-bottom: 12px; }
+    .close-btn { background: none; border: none; font-size: 20px; cursor: pointer; color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-left">
+      <span class="logo-badge">AG</span>
+      <div>
+        <h1>Autonomous Agent Oversight</h1>
+        <div class="subtitle">Multi-Department Task & Delivery Pipeline</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <input type="text" class="search-input" placeholder="Search tasks, IDs, tags..." />
+      <button class="btn btn-secondary">Filter</button>
+      <button class="btn btn-primary">+ Create Item</button>
+    </div>
+  </header>
+
+  <main class="kanban-grid">
+    <!-- Backlog Column -->
+    <div class="column">
+      <div class="column-header">
+        <span class="column-title">Backlog</span>
+        <span class="column-count">2</span>
+      </div>
+      <div class="card-list">
+        <div class="kanban-card" onclick="openDetail('#64', 'Agent Memory SQLite Caching Layer', 'development', 'p2', 'Cache shared organization context in local sqlite to reduce prompt token duplication.')">
+          <div class="card-meta">
+            <span class="card-id">#64</span>
+            <span class="badge badge-p2">P2</span>
+          </div>
+          <div class="card-title">Agent Memory SQLite Caching Layer</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">development</span>
+            <span>2h ago</span>
+          </div>
+        </div>
+
+        <div class="kanban-card" onclick="openDetail('#65', 'Dark Mode & Theme Persistence', 'product-management', 'p2', 'Define color tokens for high-contrast dark theme across all management boards.')">
+          <div class="card-meta">
+            <span class="card-id">#65</span>
+            <span class="badge badge-p2">P2</span>
+          </div>
+          <div class="card-title">Dark Mode & Theme Persistence</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">product</span>
+            <span>4h ago</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ready Column -->
+    <div class="column">
+      <div class="column-header">
+        <span class="column-title">Ready</span>
+        <span class="column-count">1</span>
+      </div>
+      <div class="card-list">
+        <div class="kanban-card" onclick="openDetail('#63', 'Department Webhook Signature Verification', 'development', 'p1', 'Implement HMAC verification on inbound Slack and GitHub webhooks before enqueuing.')">
+          <div class="card-meta">
+            <span class="card-id">#63</span>
+            <span class="badge badge-p1">P1</span>
+          </div>
+          <div class="card-title">Department Webhook Signature Verification</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">development</span>
+            <span>1d ago</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- In Progress Column -->
+    <div class="column">
+      <div class="column-header">
+        <span class="column-title">In Progress</span>
+        <span class="column-count">2</span>
+      </div>
+      <div class="card-list">
+        <div class="kanban-card" onclick="openDetail('#58', 'Web Kanban Oversight Board backed by Postgres', 'development', 'p1', 'Complete REST API and UI integration for persistent board items.')">
+          <div class="card-meta">
+            <span class="card-id">#58</span>
+            <span class="badge badge-p1">P1</span>
+          </div>
+          <div class="card-title">Web Kanban Oversight Board backed by Postgres</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">development</span>
+            <span>Running</span>
+          </div>
+        </div>
+
+        <div class="kanban-card" onclick="openDetail('#62', 'Redesign Interactive Wireframe UI & Layout', 'development', 'p1', 'Upgrade visual styling, remove Slack inline code leakage, stage UI clean.')">
+          <div class="card-meta">
+            <span class="card-id">#62</span>
+            <span class="badge badge-p1">P1</span>
+          </div>
+          <div class="card-title">Redesign Interactive Wireframe UI & Layout</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">development</span>
+            <span>Active</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Review Column -->
+    <div class="column">
+      <div class="column-header">
+        <span class="column-title">Review</span>
+        <span class="column-count">1</span>
+      </div>
+      <div class="card-list">
+        <div class="kanban-card" onclick="openDetail('#61', 'Add @playwright/test to package.json devDependencies', 'qa-testing', 'p1', 'Install Playwright test runner and headless Chromium for automated E2E checks.')">
+          <div class="card-meta">
+            <span class="card-id">#61</span>
+            <span class="badge badge-p1">P1</span>
+          </div>
+          <div class="card-title">Add @playwright/test to devDependencies</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">qa-testing</span>
+            <span>Reviewing</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Done Column -->
+    <div class="column">
+      <div class="column-header">
+        <span class="column-title">Done</span>
+        <span class="column-count">1</span>
+      </div>
+      <div class="card-list">
+        <div class="kanban-card" onclick="openDetail('#55', 'Fix HTTP 404 Routing for Kanban Board at :3100', 'development', 'p0', 'Resolved reverse proxy and static routing in server.js.')">
+          <div class="card-meta">
+            <span class="card-id">#55</span>
+            <span class="badge badge-p0">P0</span>
+          </div>
+          <div class="card-title">Fix HTTP Routing for Kanban Board at :3100</div>
+          <div class="card-footer">
+            <span class="badge badge-dept">development</span>
+            <span>Verified</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Side Drawer Details Modal -->
+  <div id="detailModal" class="modal-overlay" onclick="closeDetail(event)">
+    <div class="modal-panel" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <span id="modalId" style="font-weight:700; color:var(--text-muted); font-size:14px;"></span>
+        <button class="close-btn" onclick="closeDetail()">&times;</button>
+      </div>
+      <h2 id="modalTitle" style="font-size:18px; font-weight:700;"></h2>
+      <div style="display:flex; gap:8px;">
+        <span id="modalPriority" class="badge"></span>
+        <span id="modalDept" class="badge badge-dept"></span>
+      </div>
+      <div>
+        <h4 style="font-size:12px; text-transform:uppercase; color:var(--text-muted); margin-bottom:6px;">Description</h4>
+        <p id="modalDesc" style="font-size:14px; color:var(--text-main); line-height:1.6;"></p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function openDetail(id, title, dept, priority, desc) {
+      document.getElementById('modalId').innerText = id;
+      document.getElementById('modalTitle').innerText = title;
+      document.getElementById('modalDept').innerText = dept;
+      const prioBadge = document.getElementById('modalPriority');
+      prioBadge.className = 'badge badge-' + priority;
+      prioBadge.innerText = priority.toUpperCase();
+      document.getElementById('modalDesc').innerText = desc;
+      document.getElementById('detailModal').classList.add('active');
+    }
+
+    function closeDetail(event) {
+      if (!event || event.target.id === 'detailModal' || event.target.className === 'close-btn') {
+        document.getElementById('detailModal').classList.remove('active');
+      }
+    }
+  </script>
+</body>
+</html>

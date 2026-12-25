@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-hover: #334155;
+      --border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #3b82f6;
+      --p3: #64748b;
+      --accent: #10b981;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+      min-height: 100vh;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+
+    .title-area h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge-live {
+      background: rgba(16, 185, 129, 0.2);
+      color: var(--accent);
+      font-size: 0.75rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      border: 1px solid var(--accent);
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    select, button {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+
+    select:hover, button:hover {
+      background: var(--surface-hover);
+    }
+
+    button.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      font-weight: 600;
+    }
+    button.primary:hover {
+      background: #1d4ed8;
+    }
+
+    .poll-status {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .board-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(280px, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .board-grid { grid-template-columns: 1fr; }
+    }
+
+    .column {
+      background: rgba(30, 41, 59, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      min-height: 500px;
+    }
+
+    .col-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+
+    .col-count {
+      background: var(--surface-hover);
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-size: 0.8rem;
+    }
+
+    .card-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2);
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: #64748b;
+    }
+
+    .card-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 0.75rem;
+    }
+
+    .p-tag {
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      text-transform: uppercase;
+      font-size: 0.7rem;
+    }
+    .p-p0 { background: rgba(239, 68, 68, 0.2); color: var(--p0); border: 1px solid var(--p0); }
+    .p-p1 { background: rgba(249, 115, 22, 0.2); color: var(--p1); border: 1px solid var(--p1); }
+    .p-p2 { background: rgba(59, 130, 246, 0.2); color: var(--p2); border: 1px solid var(--p2); }
+    .p-p3 { background: rgba(100, 116, 139, 0.2); color: var(--p3); border: 1px solid var(--p3); }
+
+    .dept-tag {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-muted);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+
+    .card-title {
+      font-size: 0.9rem;
+      line-height: 1.4;
+      font-weight: 500;
+      margin-bottom: 10px;
+    }
+
+    .card-footer {
+      display: flex;
+      justify-content: space-between;
+      color: var(--text-muted);
+      font-size: 0.75rem;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 10px;
+      color: var(--text-muted);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="title-area">
+      <h1>⚡ Agent Kanban Oversight Board <span class="badge-live">Live 5s Polling</span></h1>
+    </div>
+    <div class="controls">
+      <label for="deptFilter" style="font-size:0.85rem; color:var(--text-muted);">Department:</label>
+      <select id="deptFilter" onchange="renderBoard()">
+        <option value="all">All Departments</option>
+        <option value="product-management">product-management</option>
+        <option value="development">development</option>
+        <option value="qa-testing">qa-testing</option>
+        <option value="executive">executive</option>
+      </select>
+
+      <button onclick="togglePolling()" id="togglePollBtn">Pause Polling</button>
+      <button class="primary" onclick="pollData()">Refresh Now</button>
+      <div class="poll-status" id="pollTimer">Next sync in 5s</div>
+    </div>
+  </header>
+
+  <main class="board-grid">
+    <!-- To Do -->
+    <section class="column" id="col-todo">
+      <div class="col-header">
+        <span>To Do</span>
+        <span class="col-count" id="count-todo">0</span>
+      </div>
+      <div class="card-list" id="list-todo"></div>
+    </section>
+
+    <!-- In Progress -->
+    <section class="column" id="col-in_progress">
+      <div class="col-header">
+        <span>In Progress</span>
+        <span class="col-count" id="count-in_progress">0</span>
+      </div>
+      <div class="card-list" id="list-in_progress"></div>
+    </section>
+
+    <!-- Done -->
+    <section class="column" id="col-done">
+      <div class="col-header">
+        <span>Done</span>
+        <span class="col-count" id="count-done">0</span>
+      </div>
+      <div class="card-list" id="list-done"></div>
+    </section>
+  </main>
+
+  <script>
+    // In-memory mock representing board_items PostgreSQL table
+    let mockBoardItems = [
+      { id: 101, dept: 'product-management', priority: 'p1', title: 'Kanban Oversight Board PRD & Spec', status: 'done', updated_at: '25m ago' },
+      { id: 102, dept: 'development', priority: 'p0', title: 'Postgres board_items query API endpoint', status: 'in_progress', updated_at: '3m ago' },
+      { id: 103, dept: 'qa-testing', priority: 'p1', title: 'Playwright test suite for 5s polling verification', status: 'todo', updated_at: '12m ago' },
+      { id: 104, dept: 'development', priority: 'p1', title: 'Implement Express API with pool client', status: 'in_progress', updated_at: '1m ago' },
+      { id: 105, dept: 'executive', priority: 'p2', title: 'Review sprint deliverables and milestones', status: 'done', updated_at: '1h ago' },
+      { id: 106, dept: 'qa-testing', priority: 'p2', title: 'Cross-browser rendering tests for Kanban grid', status: 'todo', updated_at: '18m ago' }
+    ];
+
+    let countdown = 5;
+    let isPollingActive = true;
+    let intervalTimer = null;
+
+    function renderBoard() {
+      const selectedDept = document.getElementById('deptFilter').value;
+      const statuses = ['todo', 'in_progress', 'done'];
+
+      statuses.forEach(status => {
+        const container = document.getElementById(`list-${status}`);
+        const countSpan = document.getElementById(`count-${status}`);
+
+        const items = mockBoardItems.filter(item => {
+          const matchStatus = item.status === status;
+          const matchDept = (selectedDept === 'all') || (item.dept === selectedDept);
+          return matchStatus && matchDept;
+        });
+
+        countSpan.textContent = items.length;
+
+        if (items.length === 0) {
+          container.innerHTML = `<div class="empty-state">No items in this column</div>`;
+        } else {
+          container.innerHTML = items.map(item => `
+            <article class="card">
+              <div class="card-meta">
+                <span class="p-tag p-${item.priority}">${item.priority}</span>
+                <span class="dept-tag">${item.dept}</span>
+              </div>
+              <div class="card-title">${escapeHtml(item.title)}</div>
+              <div class="card-footer">
+                <span>#${item.id}</span>
+                <span>${item.updated_at}</span>
+              </div>
+            </article>
+          `).join('');
+        }
+      });
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' })[m]);
+    }
+
+    function pollData() {
+      // Simulates real-time update from Postgres
+      countdown = 5;
+      document.getElementById('pollTimer').textContent = `Syncing...`;
+
+      setTimeout(() => {
+        // Randomly simulate occasional live status transition for demonstration
+        if (Math.random() > 0.6) {
+          const pending = mockBoardItems.find(i => i.status === 'todo');
+          if (pending) {
+            pending.status = 'in_progress';
+            pending.updated_at = 'Just now';
+          }
+        }
+        renderBoard();
+        document.getElementById('pollTimer').textContent = `Next sync in ${countdown}s`;
+      }, 350);
+    }
+
+    function startTimer() {
+      if (intervalTimer) clearInterval(intervalTimer);
+      intervalTimer = setInterval(() => {
+        if (!isPollingActive) return;
+        countdown--;
+        if (countdown <= 0) {
+          pollData();
+        } else {
+          document.getElementById('pollTimer').textContent = `Next sync in ${countdown}s`;
+        }
+      }, 1000);
+    }
+
+    function togglePolling() {
+      isPollingActive = !isPollingActive;
+      const btn = document.getElementById('togglePollBtn');
+      if (isPollingActive) {
+        btn.textContent = 'Pause Polling';
+        countdown = 5;
+        document.getElementById('pollTimer').textContent = `Next sync in ${countdown}s`;
+      } else {
+        btn.textContent = 'Resume Polling';
+        document.getElementById('pollTimer').textContent = 'Polling paused';
+      }
+    }
+
+    // Initialize board
+    renderBoard();
+    startTimer();
+  </script>
+</body>
+</html>

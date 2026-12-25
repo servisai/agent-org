@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --card-border: #334155;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #38bdf8;
+      --danger: #ef4444;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #eab308;
+      --p3: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background-color: var(--bg); color: var(--text-main); padding: 24px; min-height: 100vh; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; }
+    h1 { font-size: 1.5rem; font-weight: 700; }
+    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    select, button {
+      background: var(--card-bg); color: var(--text-main); border: 1px solid var(--card-border);
+      padding: 8px 14px; border-radius: 6px; font-size: 0.875rem; cursor: pointer; transition: all 0.2s ease;
+    }
+    select:focus, button:focus { outline: 2px solid var(--primary); }
+    button:hover { background: #273549; }
+    button.active { border-color: var(--primary); color: var(--primary); }
+    .status-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; font-size: 0.825rem; color: var(--text-muted); }
+    .status-badge { display: inline-flex; align-items: center; gap: 6px; }
+    .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; }
+    .pulse-dot.paused { background: #eab308; }
+    .pulse-dot.error { background: var(--danger); }
+    .pulse-animation { animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0% { opacity: 1; } 50% { opacity: 0.4; } 100% { opacity: 1; } }
+    .error-banner {
+      display: none; background: rgba(239, 68, 68, 0.15); border: 1px solid var(--danger);
+      color: #fca5a5; padding: 10px 14px; border-radius: 6px; margin-bottom: 20px; font-size: 0.875rem;
+    }
+    .board-grid { display: grid; grid-template-columns: repeat(3, minmax(280px, 1fr)); gap: 20px; }
+    @media (max-width: 900px) { .board-grid { grid-template-columns: 1fr; } }
+    .column { background: rgba(30, 41, 59, 0.6); border: 1px solid var(--card-border); border-radius: 8px; padding: 16px; display: flex; flex-direction: column; min-height: 480px; }
+    .col-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; font-weight: 600; font-size: 0.95rem; border-bottom: 1px solid var(--card-border); padding-bottom: 8px; }
+    .item-count { background: var(--card-border); font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; }
+    .items-container { display: flex; flex-direction: column; gap: 12px; flex: 1; }
+    .card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 6px; padding: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.3); }
+    .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .priority-badge { font-size: 0.7rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; color: #fff; }
+    .priority-p0 { background: var(--p0); }
+    .priority-p1 { background: var(--p1); }
+    .priority-p2 { background: var(--p2); color: #000; }
+    .priority-p3 { background: var(--p3); }
+    .card-title { font-size: 0.95rem; font-weight: 500; margin-bottom: 8px; line-height: 1.4; }
+    .card-meta { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--text-muted); }
+    .empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 160px; color: var(--text-muted); font-size: 0.85rem; border: 2px dashed var(--card-border); border-radius: 6px; margin: auto 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Agile Kanban Oversight Board</h1>
+    </div>
+    <div class="controls">
+      <label for="deptSelect" style="font-size:0.875rem; color:var(--text-muted)">Department:</label>
+      <select id="deptSelect" aria-label="Department Filter">
+        <option value="all">All Departments</option>
+      </select>
+      <button id="refreshBtn" title="Fetch latest items immediately">↻ Refresh</button>
+      <button id="togglePollBtn" title="Toggle 5-second automatic polling">⏸ Pause Polling</button>
+    </div>
+  </header>
+
+  <div class="status-bar">
+    <span class="status-badge">
+      <span class="pulse-dot pulse-animation" id="pollDot"></span>
+      <span id="pollStatus">Polling Active (5s)</span>
+    </span>
+    <span>•</span>
+    <span id="lastUpdated">Last sync: Initializing...</span>
+  </div>
+
+  <div class="error-banner" id="errorBanner" role="alert"></div>
+
+  <div class="board-grid">
+    <section class="column" aria-labelledby="col-todo-title">
+      <div class="col-header">
+        <span id="col-todo-title">TODO</span>
+        <span class="item-count" id="count-todo">0</span>
+      </div>
+      <div class="items-container" id="col-todo"></div>
+    </section>
+
+    <section class="column" aria-labelledby="col-progress-title">
+      <div class="col-header">
+        <span id="col-progress-title">IN PROGRESS</span>
+        <span class="item-count" id="count-in_progress">0</span>
+      </div>
+      <div class="items-container" id="col-in_progress"></div>
+    </section>
+
+    <section class="column" aria-labelledby="col-done-title">
+      <div class="col-header">
+        <span id="col-done-title">DONE</span>
+        <span class="item-count" id="count-done">0</span>
+      </div>
+      <div class="items-container" id="col-done"></div>
+    </section>
+  </div>
+
+  <script>
+    (() => {
+      // Application State
+      let isPolling = true;
+      let pollTimer = null;
+      const POLL_INTERVAL = 5000;
+      let cachedItems = [];
+
+      const deptSelect = document.getElementById('deptSelect');
+      const refreshBtn = document.getElementById('refreshBtn');
+      const togglePollBtn = document.getElementById('togglePollBtn');
+      const pollDot = document.getElementById('pollDot');
+      const pollStatus = document.getElementById('pollStatus');
+      const lastUpdated = document.getElementById('lastUpdated');
+      const errorBanner = document.getElementById('errorBanner');
+
+      const colContainers = {
+        todo: document.getElementById('col-todo'),
+        in_progress: document.getElementById('col-in_progress'),
+        done: document.getElementById('col-done')
+      };
+
+      const countLabels = {
+        todo: document.getElementById('count-todo'),
+        in_progress: document.getElementById('count-in_progress'),
+        done: document.getElementById('count-done')
+      };
+
+      function showError(message) {
+        errorBanner.textContent = message;
+        errorBanner.style.display = 'block';
+        pollDot.className = 'pulse-dot error';
+      }
+
+      function clearError() {
+        errorBanner.style.display = 'none';
+        errorBanner.textContent = '';
+        if (isPolling) {
+          pollDot.className = 'pulse-dot pulse-animation';
+        } else {
+          pollDot.className = 'pulse-dot paused';
+        }
+      }
+
+      function formatTimestamp(isoStr) {
+        if (!isoStr) return '';
+        try {
+          const d = new Date(isoStr);
+          return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        } catch {
+          return isoStr;
+        }
+      }
+
+      // Safe DOM Card Creation (avoids innerHTML injection vulnerabilities)
+      function createCardElement(item) {
+        const card = document.createElement('article');
+        card.className = 'card';
+
+        const top = document.createElement('div');
+        top.className = 'card-top';
+
+        const badge = document.createElement('span');
+        const prio = (item.priority || 'p3').toLowerCase();
+        badge.className = `priority-badge priority-${prio}`;
+        badge.textContent = prio.toUpperCase();
+
+        const idLabel = document.createElement('span');
+        idLabel.style.fontSize = '0.75rem';
+        idLabel.style.color = 'var(--text-muted)';
+        idLabel.textContent = `#${item.id}`;
+
+        top.appendChild(badge);
+        top.appendChild(idLabel);
+
+        const title = document.createElement('h3');
+        title.className = 'card-title';
+        title.textContent = item.title;
+
+        const meta = document.createElement('div');
+        meta.className = 'card-meta';
+
+        const deptSpan = document.createElement('span');
+        deptSpan.textContent = item.department;
+
+        const dateSpan = document.createElement('span');
+        dateSpan.textContent = formatTimestamp(item.created_at);
+
+        meta.appendChild(deptSpan);
+        meta.appendChild(dateSpan);
+
+        card.appendChild(top);
+        card.appendChild(title);
+        card.appendChild(meta);
+
+        return card;
+      }
+
+      function renderColumns(items) {
+        const buckets = { todo: [], in_progress: [], done: [] };
+
+        items.forEach(item => {
+          if (buckets[item.status]) {
+            buckets[item.status].push(item);
+          }
+        });
+
+        Object.keys(colContainers).forEach(status => {
+          const container = colContainers[status];
+          container.innerHTML = '';
+          const colItems = buckets[status];
+          countLabels[status].textContent = colItems.length;
+
+          if (colItems.length === 0) {
+            const emptyDiv = document.createElement('div');
+            emptyDiv.className = 'empty-state';
+            emptyDiv.textContent = `No items in ${status.replace('_', ' ')}`;
+            container.appendChild(emptyDiv);
+          } else {
+            colItems.forEach(item => {
+              container.appendChild(createCardElement(item));
+            });
+          }
+        });
+      }
+
+      async function populateDepartments() {
+        try {
+          const res = await fetch('/api/departments');
+          if (!res.ok) return;
+          const json = await res.json();
+          if (json.success && Array.isArray(json.departments)) {
+            const currentVal = deptSelect.value;
+            deptSelect.innerHTML = '<option value="all">All Departments</option>';
+            json.departments.forEach(dept => {
+              const opt = document.createElement('option');
+              opt.value = dept;
+              opt.textContent = dept;
+              deptSelect.appendChild(opt);
+            });
+            deptSelect.value = currentVal;
+          }
+        } catch {
+          // Non-blocking degradation
+        }
+      }
+
+      async function fetchBoardItems() {
+        const selectedDept = deptSelect.value;
+        let url = '/api/board-items';
+        if (selectedDept && selectedDept !== 'all') {
+          url += `?department=${encodeURIComponent(selectedDept)}`;
+        }
+
+        try {
+          const response = await fetch(url);
+          if (!response.ok) {
+            const errData = await response.json().catch(() => ({}));
+            throw new Error(errData.error || `HTTP ${response.status}: Failed to load board items`);
+          }
+
+          const data = await response.json();
+          if (!data.success) {
+            throw new Error(data.error || 'API returned an unsuccessful payload');
+          }
+
+          clearError();
+          cachedItems = data.data;
+          renderColumns(cachedItems);
+          lastUpdated.textContent = `Last sync: ${new Date().toLocaleTimeString()}`;
+        } catch (err) {
+          showError(`Network/Server Error: ${err.message}. Retrying on next cycle.`);
+        }
+      }
+
+      function setupAutoPolling() {
+        if (pollTimer) clearInterval(pollTimer);
+        if (isPolling) {
+          pollTimer = setInterval(fetchBoardItems, POLL_INTERVAL);
+          pollStatus.textContent = 'Polling Active (5s)';
+          togglePollBtn.textContent = '⏸ Pause Polling';
+          togglePollBtn.classList.remove('active');
+          pollDot.className = 'pulse-dot pulse-animation';
+        } else {
+          pollStatus.textContent = 'Polling Paused';
+          togglePollBtn.textContent = '▶ Resume Polling';
+          togglePollBtn.classList.add('active');
+          pollDot.className = 'pulse-dot paused';
+        }
+      }
+
+      // Event Listeners
+      deptSelect.addEventListener('change', () => {
+        fetchBoardItems();
+      });
+
+      refreshBtn.addEventListener('click', () => {
+        fetchBoardItems();
+      });
+
+      togglePollBtn.addEventListener('click', () => {
+        isPolling = !isPolling;
+        setupAutoPolling();
+      });
+
+      // Initialization
+      populateDepartments();
+      fetchBoardItems();
+      setupAutoPolling();
+    })();
+  </script>
+</body>
+</html>

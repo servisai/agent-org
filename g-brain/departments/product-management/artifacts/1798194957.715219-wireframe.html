@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent Org Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-card: #334155;
+      --border: #475569;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #3b82f6;
+      --p3: #64748b;
+      --status-todo: #fbbf24;
+      --status-prog: #38bdf8;
+      --status-done: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 1rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: #fff;
+    }
+    .brand-icon {
+      background: var(--accent);
+      color: #000;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      font-weight: 900;
+      font-size: 0.9rem;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .select-input, .btn {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.45rem 0.85rem;
+      border-radius: 6px;
+      font-size: 0.875rem;
+      outline: none;
+    }
+    .select-input:focus { border-color: var(--accent); }
+    .btn {
+      cursor: pointer;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: background 0.2s;
+    }
+    .btn:hover { background: #1e293b; }
+    .pulse-badge {
+      font-size: 0.75rem;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      padding: 0.35rem 0.65rem;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      background: var(--accent);
+      border-radius: 50%;
+      animation: blink 1.2s infinite ease-in-out;
+    }
+    @keyframes blink {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.3; transform: scale(0.8); }
+    }
+    main {
+      flex: 1;
+      padding: 1.5rem;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(280px, 1fr));
+      gap: 1.25rem;
+      overflow-x: auto;
+    }
+    @media (max-width: 900px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .column {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100vh - 120px);
+    }
+    .column-header {
+      padding: 0.85rem 1rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    .column-title {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .column-indicator {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+    }
+    .badge-count {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      padding: 0.15rem 0.5rem;
+      border-radius: 9999px;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+    .column-cards {
+      padding: 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .card {
+      background: var(--surface-card);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+      padding: 0.85rem;
+      cursor: grab;
+      transition: transform 0.15s, border-color 0.15s;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: var(--accent);
+    }
+    .card-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 0.5rem;
+      font-size: 0.75rem;
+    }
+    .card-id {
+      color: var(--text-muted);
+      font-family: monospace;
+    }
+    .tags {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .tag {
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 0.15rem 0.4rem;
+      border-radius: 4px;
+      text-transform: uppercase;
+    }
+    .tag-dept { background: #1e293b; color: #93c5fd; }
+    .tag-p0 { background: rgba(239, 68, 68, 0.2); color: var(--p0); }
+    .tag-p1 { background: rgba(249, 115, 22, 0.2); color: var(--p1); }
+    .tag-p2 { background: rgba(59, 130, 246, 0.2); color: var(--p2); }
+    .tag-p3 { background: rgba(100, 116, 139, 0.2); color: var(--p3); }
+    .card-title {
+      font-size: 0.875rem;
+      line-height: 1.35;
+      font-weight: 500;
+      margin-bottom: 0.6rem;
+    }
+    .card-footer {
+      font-size: 0.7rem;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .empty-state {
+      text-align: center;
+      padding: 2.5rem 1rem;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      margin: 0.5rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-icon">⬡</div>
+      <span>Agent Oversight Kanban</span>
+    </div>
+    <div class="controls">
+      <label for="deptFilter" style="font-size: 0.8rem; color: var(--text-muted);">Dept:</label>
+      <select id="deptFilter" class="select-input" onchange="renderBoard()">
+        <option value="all">All Departments</option>
+        <option value="product-management">product-management</option>
+        <option value="development">development</option>
+        <option value="qa-testing">qa-testing</option>
+        <option value="executive">executive</option>
+      </select>
+      <div class="pulse-badge">
+        <span class="pulse-dot"></span>
+        <span id="syncText">Live (5s)</span>
+      </div>
+      <button class="btn" onclick="triggerManualSync()">↻ Sync</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- TO DO COLUMN -->
+    <div class="column">
+      <div class="column-header">
+        <div class="column-title">
+          <div class="column-indicator" style="background: var(--status-todo);"></div>
+          <span>To Do</span>
+        </div>
+        <span class="badge-count" id="count-todo">0</span>
+      </div>
+      <div class="column-cards" id="col-todo"></div>
+    </div>
+
+    <!-- IN PROGRESS COLUMN -->
+    <div class="column">
+      <div class="column-header">
+        <div class="column-title">
+          <div class="column-indicator" style="background: var(--status-prog);"></div>
+          <span>In Progress</span>
+        </div>
+        <span class="badge-count" id="count-in_progress">0</span>
+      </div>
+      <div class="column-cards" id="col-in_progress"></div>
+    </div>
+
+    <!-- DONE COLUMN -->
+    <div class="column">
+      <div class="column-header">
+        <div class="column-title">
+          <div class="column-indicator" style="background: var(--status-done);"></div>
+          <span>Done</span>
+        </div>
+        <span class="badge-count" id="count-done">0</span>
+      </div>
+      <div class="column-cards" id="col-done"></div>
+    </div>
+  </main>
+
+  <script>
+    // Mock / Postgres sample data for board_items
+    let mockItems = [
+      { id: "ITEM-101", dept: "development", priority: "p1", title: "Expose GET /api/board-items with status and dept filtering", status: "todo", updated: "5m ago" },
+      { id: "ITEM-102", dept: "qa-testing", priority: "p2", title: "Automate Playwright E2E 5s polling verification", status: "todo", updated: "18m ago" },
+      { id: "ITEM-103", dept: "product-management", priority: "p1", title: "Design wireframes and write L2 PRD for Oversight Kanban", status: "in_progress", updated: "1m ago" },
+      { id: "ITEM-104", dept: "development", priority: "p0", title: "Fix connection pool release on Postgres worker timeout", status: "in_progress", updated: "12m ago" },
+      { id: "ITEM-105", dept: "executive", priority: "p2", title: "Define cross-department SOP handoff rules", status: "done", updated: "2h ago" },
+      { id: "ITEM-106", dept: "development", priority: "p1", title: "Bootstrap initial Postgres schema for board_items", status: "done", updated: "4h ago" }
+    ];
+
+    function renderBoard() {
+      const selectedDept = document.getElementById("deptFilter").value;
+      const columns = {
+        todo: document.getElementById("col-todo"),
+        in_progress: document.getElementById("col-in_progress"),
+        done: document.getElementById("col-done")
+      };
+
+      Object.values(columns).forEach(el => el.innerHTML = "");
+      const counts = { todo: 0, in_progress: 0, done: 0 };
+
+      const filtered = mockItems.filter(item => selectedDept === "all" || item.dept === selectedDept);
+
+      filtered.forEach(item => {
+        if (!columns[item.status]) return;
+        counts[item.status]++;
+
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <div class="card-meta">
+            <span class="card-id">${item.id}</span>
+            <div class="tags">
+              <span class="tag tag-dept">${item.dept}</span>
+              <span class="tag tag-${item.priority}">${item.priority.toUpperCase()}</span>
+            </div>
+          </div>
+          <div class="card-title">${escapeHtml(item.title)}</div>
+          <div class="card-footer">
+            <span>Updated ${item.updated}</span>
+          </div>
+        `;
+        columns[item.status].appendChild(card);
+      });
+
+      // Update counters & empty states
+      ["todo", "in_progress", "done"].forEach(status => {
+        document.getElementById(`count-${status}`).innerText = counts[status];
+        if (counts[status] === 0) {
+          columns[status].innerHTML = `<div class="empty-state">No tasks in this lane</div>`;
+        }
+      });
+    }
+
+    function triggerManualSync() {
+      const badge = document.getElementById("syncText");
+      badge.innerText = "Syncing...";
+      setTimeout(() => {
+        badge.innerText = "Live (5s)";
+        renderBoard();
+      }, 400);
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    // 5-second polling simulation
+    setInterval(() => {
+      // Periodic check simulation
+      const badge = document.getElementById("syncText");
+      badge.style.opacity = "0.5";
+      setTimeout(() => badge.style.opacity = "1", 300);
+    }, 5000);
+
+    // Initial render
+    renderBoard();
+  </script>
+</body>
+</html>

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --border: #334155;
+      --accent: #38bdf8;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #eab308;
+      --p3: #64748b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background-color: var(--bg); color: var(--text); padding: 1.5rem; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; }
+    .title-group { display: flex; align-items: center; gap: 0.75rem; }
+    .badge-pulse { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.75rem; background: #064e3b; color: #34d399; padding: 0.2rem 0.6rem; border-radius: 9999px; }
+    .badge-pulse::before { content: ""; width: 6px; height: 6px; background: #34d399; border-radius: 50%; box-shadow: 0 0 6px #34d399; }
+    .controls { display: flex; gap: 0.75rem; align-items: center; }
+    select, input { background: var(--card-bg); border: 1px solid var(--border); color: var(--text); padding: 0.5rem 0.75rem; border-radius: 6px; outline: none; }
+    button { background: var(--accent); color: #0284c7; font-weight: 600; border: none; padding: 0.5rem 1rem; border-radius: 6px; cursor: pointer; }
+    .board-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; min-height: 70vh; }
+    .column { background: rgba(30, 41, 59, 0.4); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; display: flex; flex-direction: column; gap: 0.75rem; }
+    .col-header { display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; padding-bottom: 0.5rem; border-bottom: 1px solid var(--border); }
+    .counter { background: var(--border); color: var(--text); padding: 0.15rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; }
+    .card-list { display: flex; flex-direction: column; gap: 0.75rem; overflow-y: auto; flex: 1; }
+    .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.85rem; display: flex; flex-direction: column; gap: 0.5rem; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); }
+    .card-top { display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; }
+    .pill { padding: 0.15rem 0.45rem; border-radius: 4px; font-weight: 600; font-size: 0.7rem; }
+    .pill-p0 { background: rgba(239, 68, 68, 0.2); color: var(--p0); }
+    .pill-p1 { background: rgba(249, 115, 22, 0.2); color: var(--p1); }
+    .pill-p2 { background: rgba(234, 179, 8, 0.2); color: var(--p2); }
+    .pill-dept { background: #334155; color: #cbd5e1; }
+    .card-title { font-size: 0.9rem; font-weight: 500; line-height: 1.3; }
+    .card-meta { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-group">
+      <h2>Agency Kanban Oversight</h2>
+      <span class="badge-pulse">5s Auto-refresh</span>
+    </div>
+    <div class="controls">
+      <select id="deptFilter" onchange="filterBoard()">
+        <option value="all">All Departments</option>
+        <option value="development">development</option>
+        <option value="qa-testing">qa-testing</option>
+        <option value="product-management">product-management</option>
+        <option value="finance">finance</option>
+        <option value="customer-service">customer-service</option>
+      </select>
+      <input type="text" id="searchInput" placeholder="Filter title..." oninput="filterBoard()">
+      <button style="color: #0f172a;" onclick="fetchData()">⟳ Manual Sync</button>
+    </div>
+  </header>
+
+  <main class="board-grid">
+    <!-- To Do -->
+    <section class="column">
+      <div class="col-header">
+        <span>To Do</span>
+        <span class="counter" id="count-todo">2</span>
+      </div>
+      <div class="card-list" id="col-todo">
+        <article class="card" data-dept="development" data-title="Auth token rotation fix">
+          <div class="card-top">
+            <span class="pill pill-p1">P1</span>
+            <span class="pill pill-dept">development</span>
+          </div>
+          <div class="card-title">Auth token rotation fix</div>
+          <div class="card-meta">
+            <span>#124 · agent-dev</span>
+            <span>15m ago</span>
+          </div>
+        </article>
+        <article class="card" data-dept="finance" data-title="Stripe webhook audit">
+          <div class="card-top">
+            <span class="pill pill-p2">P2</span>
+            <span class="pill pill-dept">finance</span>
+          </div>
+          <div class="card-title">Stripe webhook audit</div>
+          <div class="card-meta">
+            <span>#125 · agent-fin</span>
+            <span>2h ago</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- In Progress -->
+    <section class="column">
+      <div class="col-header">
+        <span>In Progress</span>
+        <span class="counter" id="count-inprogress">2</span>
+      </div>
+      <div class="card-list" id="col-inprogress">
+        <article class="card" data-dept="qa-testing" data-title="Playwright UAT test suite">
+          <div class="card-top">
+            <span class="pill pill-p0">P0</span>
+            <span class="pill pill-dept">qa-testing</span>
+          </div>
+          <div class="card-title">Playwright UAT test suite</div>
+          <div class="card-meta">
+            <span>#121 · agent-qa</span>
+            <span>4m ago</span>
+          </div>
+        </article>
+        <article class="card" data-dept="development" data-title="Postgres connection pool">
+          <div class="card-top">
+            <span class="pill pill-p1">P1</span>
+            <span class="pill pill-dept">development</span>
+          </div>
+          <div class="card-title">Postgres connection pool optimization</div>
+          <div class="card-meta">
+            <span>#122 · agent-dev</span>
+            <span>12m ago</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Done -->
+    <section class="column">
+      <div class="col-header">
+        <span>Done</span>
+        <span class="counter" id="count-done">1</span>
+      </div>
+      <div class="card-list" id="col-done">
+        <article class="card" data-dept="product-management" data-title="PRD: Web Kanban Board">
+          <div class="card-top">
+            <span class="pill pill-p1">P1</span>
+            <span class="pill pill-dept">product-management</span>
+          </div>
+          <div class="card-title">PRD: Web Kanban Board</div>
+          <div class="card-meta">
+            <span>#119 · agent-pm</span>
+            <span>1h ago</span>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    function filterBoard() {
+      const dept = document.getElementById('deptFilter').value;
+      const search = document.getElementById('searchInput').value.toLowerCase();
+      document.querySelectorAll('.card').forEach(card => {
+        const cardDept = card.getAttribute('data-dept');
+        const cardTitle = card.getAttribute('data-title').toLowerCase();
+        const matchesDept = (dept === 'all' || cardDept === dept);
+        const matchesSearch = (!search || cardTitle.includes(search));
+        card.style.display = (matchesDept && matchesSearch) ? 'flex' : 'none';
+      });
+      ['todo', 'inprogress', 'done'].forEach(col => {
+        const visible = document.querySelectorAll(`#col-${col} .card[style="display: flex;"]`).length;
+        const total = document.querySelectorAll(`#col-${col} .card`).length;
+        const hidden = Array.from(document.querySelectorAll(`#col-${col} .card`)).filter(c => c.style.display === 'none').length;
+        document.getElementById(`count-${col}`).textContent = total - hidden;
+      });
+    }
+    function fetchData() {
+      console.log("Simulating 5s refresh sync with /api/board-items");
+    }
+    setInterval(fetchData, 5000);
+  </script>
+</body>
+</html>

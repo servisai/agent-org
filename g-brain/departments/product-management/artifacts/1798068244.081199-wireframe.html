@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-border: #334155;
+      --card-bg: #1e293b;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #3b82f6;
+      --p3: #64748b;
+      --col-todo: #64748b;
+      --col-prog: #f59e0b;
+      --col-done: #10b981;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Top Navigation Header */
+    header {
+      background-color: #0b1120;
+      border-bottom: 1px solid var(--surface-border);
+      padding: 1rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1);
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      font-weight: bold;
+      font-size: 14px;
+    }
+
+    .brand h1 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+
+    .poll-indicator {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      font-size: 0.825rem;
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.05);
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+      border: 1px solid var(--surface-border);
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: #10b981;
+      box-shadow: 0 0 8px #10b981;
+      animation: pulse 2s infinite ease-in-out;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.85); }
+    }
+
+    .btn-refresh {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--surface-border);
+      padding: 0.4rem 0.85rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.85rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: background 0.2s;
+    }
+
+    .btn-refresh:hover {
+      background: #334155;
+    }
+
+    /* Filter Bar */
+    .filter-bar {
+      background: #111d32;
+      padding: 0.75rem 1.5rem;
+      border-bottom: 1px solid var(--surface-border);
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      overflow-x: auto;
+    }
+
+    .filter-label {
+      font-size: 0.825rem;
+      text-transform: uppercase;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .chip-group {
+      display: flex;
+      gap: 0.5rem;
+    }
+
+    .chip {
+      background: var(--surface);
+      border: 1px solid var(--surface-border);
+      color: var(--text-muted);
+      padding: 0.35rem 0.85rem;
+      border-radius: 20px;
+      font-size: 0.825rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .chip:hover, .chip.active {
+      background: var(--accent);
+      color: #04101e;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Kanban Board Columns */
+    main {
+      flex: 1;
+      padding: 1.5rem;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1.5rem;
+      align-items: start;
+    }
+
+    @media (max-width: 960px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .kanban-col {
+      background: #162032;
+      border: 1px solid var(--surface-border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100vh - 170px);
+    }
+
+    .col-header {
+      padding: 1rem;
+      border-bottom: 1px solid var(--surface-border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .col-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .col-badge {
+      font-size: 0.75rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.1);
+      color: var(--text);
+    }
+
+    .cards-container {
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      overflow-y: auto;
+    }
+
+    /* Cards */
+    .kanban-card {
+      background: #1e293b;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 1rem;
+      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.25);
+      transition: transform 0.15s, border-color 0.15s;
+    }
+
+    .kanban-card:hover {
+      transform: translateY(-2px);
+      border-color: #475569;
+    }
+
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.5rem;
+      font-size: 0.75rem;
+    }
+
+    .item-id {
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .card-tags {
+      display: flex;
+      gap: 0.35rem;
+    }
+
+    .badge-dept {
+      background: #253349;
+      color: #93c5fd;
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .badge-priority {
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .p0 { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--p0); }
+    .p1 { background: rgba(249, 115, 22, 0.2); color: #fdba74; border: 1px solid var(--p1); }
+    .p2 { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid var(--p2); }
+
+    .card-title {
+      font-size: 0.925rem;
+      font-weight: 600;
+      line-height: 1.35;
+      margin-bottom: 0.4rem;
+      color: var(--text);
+    }
+
+    .card-meta {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      margin-top: 0.6rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+      padding-top: 0.5rem;
+    }
+
+    /* Empty state */
+    .empty-state {
+      padding: 2rem 1rem;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+      border: 1px dashed var(--surface-border);
+      border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <div class="brand-icon">▧</div>
+      <div>
+        <h1>Autonomous Oversight Board</h1>
+      </div>
+    </div>
+    <div class="controls">
+      <div class="poll-indicator">
+        <div class="pulse-dot" id="pollDot"></div>
+        <span>Auto-refresh: <strong>5s</strong></span>
+      </div>
+      <button class="btn-refresh" onclick="refreshBoard()">⟳ Sync Now</button>
+    </div>
+  </header>
+
+  <div class="filter-bar">
+    <span class="filter-label">Filter Department:</span>
+    <div class="chip-group">
+      <button class="chip active" onclick="setFilter('all', this)">All</button>
+      <button class="chip" onclick="setFilter('product-management', this)">Product Management</button>
+      <button class="chip" onclick="setFilter('development', this)">Development</button>
+      <button class="chip" onclick="setFilter('qa-testing', this)">QA & Testing</button>
+      <button class="chip" onclick="setFilter('ops', this)">Ops</button>
+    </div>
+  </div>
+
+  <main>
+    <!-- To Do Column -->
+    <section class="kanban-col">
+      <div class="col-header">
+        <div class="col-title" style="color: #cbd5e1;">
+          <span>To Do</span>
+        </div>
+        <span class="col-badge" id="count-todo">2</span>
+      </div>
+      <div class="cards-container" id="col-todo">
+        <div class="kanban-card" data-dept="product-management">
+          <div class="card-top">
+            <span class="item-id">#12</span>
+            <div class="card-tags">
+              <span class="badge-dept">product-mgmt</span>
+              <span class="badge-priority p1">P1</span>
+            </div>
+          </div>
+          <div class="card-title">Define Auth Flow & RBAC PRD</div>
+          <div class="card-meta">
+            <span>Created by Agent PM</span>
+            <span>12m ago</span>
+          </div>
+        </div>
+
+        <div class="kanban-card" data-dept="qa-testing">
+          <div class="card-top">
+            <span class="item-id">#14</span>
+            <div class="card-tags">
+              <span class="badge-dept">qa-testing</span>
+              <span class="badge-priority p2">P2</span>
+            </div>
+          </div>
+          <div class="card-title">Automate 5-Second Interval Polling E2E</div>
+          <div class="card-meta">
+            <span>Created by QA Lead</span>
+            <span>28m ago</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- In Progress Column -->
+    <section class="kanban-col">
+      <div class="col-header">
+        <div class="col-title" style="color: #f59e0b;">
+          <span>In Progress</span>
+        </div>
+        <span class="col-badge" id="count-inprogress">2</span>
+      </div>
+      <div class="cards-container" id="col-inprogress">
+        <div class="kanban-card" data-dept="development">
+          <div class="card-top">
+            <span class="item-id">#2</span>
+            <div class="card-tags">
+              <span class="badge-dept">development</span>
+              <span class="badge-priority p1">P1</span>
+            </div>
+          </div>
+          <div class="card-title">Build FastAPI board_items Reader & CORS Config</div>
+          <div class="card-meta">
+            <span>Assigned: Dev-Agent-1</span>
+            <span>2m ago</span>
+          </div>
+        </div>
+
+        <div class="kanban-card" data-dept="ops">
+          <div class="card-top">
+            <span class="item-id">#5</span>
+            <div class="card-tags">
+              <span class="badge-dept">ops</span>
+              <span class="badge-priority p0">P0</span>
+            </div>
+          </div>
+          <div class="card-title">Postgres Connection Pool Saturation Triage</div>
+          <div class="card-meta">
+            <span>Assigned: Ops-Worker</span>
+            <span>45s ago</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Done Column -->
+    <section class="kanban-col">
+      <div class="col-header">
+        <div class="col-title" style="color: #10b981;">
+          <span>Done</span>
+        </div>
+        <span class="col-badge" id="count-done">2</span>
+      </div>
+      <div class="cards-container" id="col-done">
+        <div class="kanban-card" data-dept="product-management">
+          <div class="card-top">
+            <span class="item-id">#1</span>
+            <div class="card-tags">
+              <span class="badge-dept">product-mgmt</span>
+              <span class="badge-priority p1">P1</span>
+            </div>
+          </div>
+          <div class="card-title">Initial Org Setup & Database Schema Migration</div>
+          <div class="card-meta">
+            <span>Closed by Supervisor</span>
+            <span>1h ago</span>
+          </div>
+        </div>
+
+        <div class="kanban-card" data-dept="development">
+          <div class="card-top">
+            <span class="item-id">#4</span>
+            <div class="card-tags">
+              <span class="badge-dept">development</span>
+              <span class="badge-priority p2">P2</span>
+            </div>
+          </div>
+          <div class="card-title">Seed board_items Postgres Mock Dataset</div>
+          <div class="card-meta">
+            <span>Merged to main</span>
+            <span>40m ago</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let activeFilter = 'all';
+
+    function setFilter(dept, element) {
+      activeFilter = dept;
+      document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+      element.classList.add('active');
+
+      const cards = document.querySelectorAll('.kanban-card');
+      cards.forEach(card => {
+        const cardDept = card.getAttribute('data-dept');
+        if (dept === 'all' || cardDept === dept) {
+          card.style.display = 'block';
+        } else {
+          card.style.display = 'none';
+        }
+      });
+      updateBadges();
+    }
+
+    function updateBadges() {
+      ['todo', 'inprogress', 'done'].forEach(col => {
+        const visible = Array.from(document.querySelectorAll(`#col-${col} .kanban-card`))
+          .filter(c => c.style.display !== 'none').length;
+        document.getElementById(`count-${col}`).textContent = visible;
+      });
+    }
+
+    function refreshBoard() {
+      const dot = document.getElementById('pollDot');
+      dot.style.background = '#38bdf8';
+      setTimeout(() => {
+        dot.style.background = '#10b981';
+      }, 400);
+      console.log('Synchronized with board_items');
+    }
+
+    // 5-second automatic poll simulator
+    setInterval(refreshBoard, 5000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Web Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card-bg: #1e293b;
+      --col-bg: #0f172a;
+      --border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #38bdf8;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --p1: #f43f5e;
+      --p2: #f59e0b;
+      --p3: #10b981;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background-color: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
+    
+    /* Header */
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand h1 { font-size: 1.4rem; font-weight: 700; letter-spacing: -0.02em; }
+    
+    .status-group { display: flex; align-items: center; gap: 12px; }
+    .live-indicator { display: flex; align-items: center; gap: 8px; font-size: 0.85rem; padding: 6px 12px; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.3); border-radius: 9999px; color: var(--success); font-weight: 600; }
+    .pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 8px var(--success); animation: pulse 2s infinite; }
+    .pulse-dot.error { background: var(--danger); box-shadow: 0 0 8px var(--danger); animation: none; }
+    
+    @keyframes pulse {
+      0% { transform: scale(0.95); opacity: 0.8; }
+      50% { transform: scale(1.3); opacity: 1; }
+      100% { transform: scale(0.95); opacity: 0.8; }
+    }
+
+    .btn-toggle { background: #1e293b; color: var(--text-muted); border: 1px solid var(--border); padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 0.8rem; }
+    .btn-toggle:hover { color: var(--text); border-color: var(--primary); }
+
+    /* Offline / Error Banner */
+    #errorBanner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--danger);
+      color: #fca5a5;
+      padding: 12px 18px;
+      border-radius: 8px;
+      margin-bottom: 20px;
+      font-size: 0.9rem;
+    }
+    #errorBanner.visible { display: flex; }
+    #errorBanner button { background: var(--danger); color: #fff; border: none; padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 0.8rem; font-weight: 600; }
+
+    /* Success Toast */
+    #toastBanner {
+      display: none;
+      background: rgba(34, 197, 94, 0.15);
+      border: 1px solid var(--success);
+      color: #86efac;
+      padding: 8px 16px;
+      border-radius: 6px;
+      margin-bottom: 16px;
+      font-size: 0.85rem;
+    }
+
+    /* Controls */
+    .controls-bar { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 24px; align-items: center; }
+    .search-box { position: relative; flex: 1; min-width: 240px; }
+    .search-box input { width: 100%; background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; outline: none; }
+    .search-box input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2); }
+    
+    .dept-box select { background: #0f172a; color: var(--text); border: 1px solid var(--border); padding: 10px 14px; border-radius: 8px; font-size: 0.9rem; outline: none; cursor: pointer; }
+    .dept-box select:focus { border-color: var(--primary); }
+
+    /* Kanban Columns */
+    .kanban-board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; align-items: start; }
+    @media (max-width: 900px) {
+      .kanban-board { grid-template-columns: 1fr; }
+    }
+
+    .column { background: var(--col-bg); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; min-height: 480px; }
+    .column-header { display: flex; justify-content: space-between; align-items: center; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 2px solid #1e293b; }
+    .col-title { font-weight: 700; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.05em; display: flex; align-items: center; gap: 8px; }
+    .col-count { background: #1e293b; color: var(--text-muted); font-size: 0.8rem; padding: 2px 8px; border-radius: 12px; }
+
+    .card-list { display: flex; flex-direction: column; gap: 12px; flex-grow: 1; }
+    .card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 14px; box-shadow: 0 2px 4px rgba(0,0,0,0.2); transition: transform 0.15s ease, border-color 0.15s ease; }
+    .card:hover { transform: translateY(-2px); border-color: #475569; }
+
+    .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 8px; }
+    .card-title { font-size: 0.95rem; font-weight: 600; line-height: 1.3; }
+    
+    .priority-badge { font-size: 0.7rem; font-weight: 800; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; white-space: nowrap; }
+    .p-P1, .p-High, .p-1 { background: rgba(244, 63, 94, 0.2); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.4); }
+    .p-P2, .p-Medium, .p-2 { background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .p-P3, .p-Low, .p-3 { background: rgba(16, 185, 129, 0.2); color: #a7f3d0; border: 1px solid rgba(16, 185, 129, 0.4); }
+
+    .card-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 0.8rem; color: var(--text-muted); }
+    .dept-tag { background: rgba(56, 189, 248, 0.1); color: var(--primary); padding: 2px 6px; border-radius: 4px; font-weight: 500; }
+    .assignee { display: flex; align-items: center; gap: 4px; }
+    .updated-time { font-size: 0.75rem; color: #64748b; margin-top: 6px; text-align: right; }
+
+    /* Empty Column State */
+    .empty-state { text-align: center; color: var(--text-muted); padding: 40px 16px; border: 1px dashed #334155; border-radius: 8px; margin-top: auto; margin-bottom: auto; }
+    .empty-icon { font-size: 1.8rem; margin-bottom: 6px; opacity: 0.6; }
+    .empty-text { font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <h1>Kanban Oversight Board</h1>
+    </div>
+    <div class="status-group">
+      <div id="liveIndicator" class="live-indicator">
+        <div id="pulseDot" class="pulse-dot"></div>
+        <span id="syncStatus">LIVE (5000ms)</span>
+      </div>
+      <button id="togglePollingBtn" class="btn-toggle">Pause</button>
+    </div>
+  </header>
+
+  <div id="errorBanner">
+    <div><strong>Connectivity Error:</strong> Unable to communicate with board items API. <span id="errorDetails"></span></div>
+    <button id="retryBtn">Retry Now</button>
+  </div>
+  <div id="toastBanner">Connection Restored. Board synced.</div>
+
+  <div class="controls-bar">
+    <div class="search-box">
+      <input type="text" id="searchInput" placeholder="Search title or assignee (debounced)...">
+    </div>
+    <div class="dept-box">
+      <select id="deptSelect">
+        <option value="">All Departments</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="kanban-board">
+    <!-- To Do -->
+    <div class="column" id="col-todo">
+      <div class="column-header">
+        <span class="col-title">To Do</span>
+        <span class="col-count" id="count-todo">0</span>
+      </div>
+      <div class="card-list" id="cards-todo"></div>
+    </div>
+
+    <!-- In Progress -->
+    <div class="column" id="col-in-progress">
+      <div class="column-header">
+        <span class="col-title">In Progress</span>
+        <span class="col-count" id="count-in-progress">0</span>
+      </div>
+      <div class="card-list" id="cards-in-progress"></div>
+    </div>
+
+    <!-- Done -->
+    <div class="column" id="col-done">
+      <div class="column-header">
+        <span class="col-title">Done</span>
+        <span class="col-count" id="count-done">0</span>
+      </div>
+      <div class="card-list" id="cards-done"></div>
+    </div>
+  </div>
+
+  <script>
+    // In-memory demo data for standalone preview fallback
+    const mockItems = [
+      { id: 1, title: 'Upgrade Production DB Cluster', department: 'devops', status: 'todo', priority: 'P1', assignee: 'sarah', updated_at: new Date(Date.now() - 15 * 60000).toISOString() },
+      { id: 2, title: 'Build Web Kanban Oversight Board', department: 'development', status: 'in_progress', priority: 'P1', assignee: 'alex', updated_at: new Date(Date.now() - 3 * 60000).toISOString() },
+      { id: 3, title: 'Implement Health Probe Route', department: 'development', status: 'done', priority: 'P2', assignee: 'dave', updated_at: new Date(Date.now() - 45 * 60000).toISOString() },
+      { id: 4, title: 'PRD REQ-1 through REQ-5 Verification', department: 'qa-testing', status: 'in_progress', priority: 'P2', assignee: 'elena', updated_at: new Date(Date.now() - 12 * 60000).toISOString() },
+      { id: 5, title: 'Audit PostgreSQL board_items Indices', department: 'data-eng', status: 'todo', priority: 'P3', assignee: 'claire', updated_at: new Date(Date.now() - 120 * 60000).toISOString() },
+      { id: 6, title: 'Initial Schema Migrations', department: 'data-eng', status: 'done', priority: 'P2', assignee: 'elena', updated_at: new Date(Date.now() - 180 * 60000).toISOString() }
+    ];
+
+    let itemsCache = [];
+    let isPollingActive = true;
+    let pollTimer = null;
+    const POLL_INTERVAL = 5000; // 5000ms strictly adhering to REQ-3
+
+    // UI Elements
+    const searchInput = document.getElementById('searchInput');
+    const deptSelect = document.getElementById('deptSelect');
+    const pulseDot = document.getElementById('pulseDot');
+    const syncStatus = document.getElementById('syncStatus');
+    const togglePollingBtn = document.getElementById('togglePollingBtn');
+    const errorBanner = document.getElementById('errorBanner');
+    const toastBanner = document.getElementById('toastBanner');
+    const retryBtn = document.getElementById('retryBtn');
+
+    // Debounce helper
+    function debounce(fn, ms) {
+      let timeout;
+      return function(...args) {
+        clearTimeout(timeout);
+        timeout = setTimeout(() => fn.apply(this, args), ms);
+      };
+    }
+
+    // Time Formatter
+    function timeAgo(dateString) {
+      if (!dateString) return '';
+      const seconds = Math.floor((new Date() - new Date(dateString)) / 1000);
+      if (seconds < 60) return `${Math.max(1, seconds)}s ago`;
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) return `${minutes}m ago`;
+      const hours = Math.floor(minutes / 60);
+      if (hours < 24) return `${hours}h ago`;
+      return `${Math.floor(hours / 24)}d ago`;
+    }
+
+    // Fetch items with fallback
+    async function fetchBoardItems() {
+      const selectedDept = deptSelect.value;
+      const url = `/api/board-items${selectedDept ? `?department=${encodeURIComponent(selectedDept)}` : ''}`;
+
+      try {
+        let data;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+        data = await res.json();
+        
+        handleSuccess(data);
+      } catch (err) {
+        // In local prototype preview without running server, fall back to mock data
+        if (window.location.protocol === 'file:' || !window.location.port) {
+          let filtered = mockItems;
+          if (selectedDept) filtered = filtered.filter(i => i.department.toLowerCase() === selectedDept.toLowerCase());
+          handleSuccess(filtered);
+          return;
+        }
+        handleError(err);
+      }
+    }
+
+    function handleSuccess(data) {
+      const wasError = errorBanner.classList.contains('visible');
+      errorBanner.classList.remove('visible');
+      pulseDot.classList.remove('error');
+      syncStatus.textContent = isPollingActive ? `LIVE (${POLL_INTERVAL}ms)` : 'PAUSED';
+
+      if (wasError) {
+        toastBanner.style.display = 'block';
+        setTimeout(() => { toastBanner.style.display = 'none'; }, 3000);
+      }
+
+      itemsCache = data;
+      populateDepartmentDropdown(data);
+      renderCards();
+    }
+
+    function handleError(err) {
+      pulseDot.classList.add('error');
+      syncStatus.textContent = 'OFFLINE';
+      errorBanner.classList.add('visible');
+      document.getElementById('errorDetails').textContent = err.message || 'Connection failed';
+    }
+
+    function populateDepartmentDropdown(items) {
+      const current = deptSelect.value;
+      const departments = new Set();
+      mockItems.forEach(i => departments.add(i.department));
+      items.forEach(i => { if (i.department) departments.add(i.department); });
+
+      // Keep "All Departments"
+      deptSelect.innerHTML = '<option value="">All Departments</option>';
+      Array.from(departments).sort().forEach(dept => {
+        const opt = document.createElement('option');
+        opt.value = dept;
+        opt.textContent = dept;
+        if (dept === current) opt.selected = true;
+        deptSelect.appendChild(opt);
+      });
+    }
+
+    function normalizeStatus(status) {
+      if (!status) return 'todo';
+      const s = status.toLowerCase().replace(/[^a-z]/g, '');
+      if (s.includes('done') || s.includes('complete')) return 'done';
+      if (s.includes('progress') || s.includes('doing')) return 'in-progress';
+      return 'todo';
+    }
+
+    function renderCards() {
+      const query = (searchInput.value || '').trim().toLowerCase();
+      const selectedDept = deptSelect.value.toLowerCase();
+
+      const filtered = itemsCache.filter(item => {
+        const matchDept = !selectedDept || (item.department && item.department.toLowerCase() === selectedDept);
+        const matchQuery = !query || 
+          (item.title && item.title.toLowerCase().includes(query)) ||
+          (item.assignee && item.assignee.toLowerCase().includes(query));
+        return matchDept && matchQuery;
+      });
+
+      const cols = {
+        'todo': document.getElementById('cards-todo'),
+        'in-progress': document.getElementById('cards-in-progress'),
+        'done': document.getElementById('cards-done')
+      };
+
+      const counts = { 'todo': 0, 'in-progress': 0, 'done': 0 };
+
+      // Clear lists
+      Object.values(cols).forEach(col => col.innerHTML = '');
+
+      filtered.forEach(item => {
+        const colKey = normalizeStatus(item.status);
+        if (cols[colKey]) {
+          counts[colKey]++;
+          const cardEl = document.createElement('div');
+          cardEl.className = 'card';
+          cardEl.innerHTML = `
+            <div class="card-head">
+              <span class="card-title">${escapeHtml(item.title)}</span>
+              <span class="priority-badge p-${escapeHtml(item.priority || 'P2')}">${escapeHtml(item.priority || 'P2')}</span>
+            </div>
+            <div class="card-meta">
+              <span class="dept-tag">${escapeHtml(item.department || 'general')}</span>
+              <span class="assignee">@${escapeHtml(item.assignee || 'unassigned')}</span>
+            </div>
+            <div class="updated-time">Updated: ${timeAgo(item.updated_at)}</div>
+          `;
+          cols[colKey].appendChild(cardEl);
+        }
+      });
+
+      // Update counters & render empty states
+      Object.keys(cols).forEach(key => {
+        document.getElementById(`count-${key}`).textContent = counts[key];
+        if (counts[key] === 0) {
+          cols[key].innerHTML = `
+            <div class="empty-state">
+              <div class="empty-icon">📂</div>
+              <div class="empty-text">No items in this column</div>
+            </div>
+          `;
+        }
+      });
+    }
+
+    function escapeHtml(str) {
+      if (!str) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    // Polling control
+    function schedulePoll() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(() => {
+        if (isPollingActive) {
+          fetchBoardItems();
+        }
+      }, POLL_INTERVAL);
+    }
+
+    // Event listeners
+    searchInput.addEventListener('input', debounce(() => renderCards(), 250));
+    deptSelect.addEventListener('change', () => fetchBoardItems());
+    
+    togglePollingBtn.addEventListener('click', () => {
+      isPollingActive = !isPollingActive;
+      togglePollingBtn.textContent = isPollingActive ? 'Pause' : 'Resume';
+      syncStatus.textContent = isPollingActive ? `LIVE (${POLL_INTERVAL}ms)` : 'PAUSED';
+      pulseDot.style.opacity = isPollingActive ? '1' : '0.3';
+    });
+
+    retryBtn.addEventListener('click', () => {
+      fetchBoardItems();
+    });
+
+    // Initial bootstrap
+    fetchBoardItems();
+    schedulePoll();
+  </script>
+</body>
+</html>

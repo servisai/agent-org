@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent OS — Kanban Oversight Board</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-left">
+      <div class="brand">
+        <span class="brand-icon">◈</span>
+        <span class="brand-name">AGENT OS</span>
+        <span class="brand-sub">Oversight Board</span>
+      </div>
+    </div>
+    <div class="header-right">
+      <div id="connectionStatus" class="badge badge-connecting" title="Stream status">
+        <span class="status-dot"></span>
+        <span class="status-label">Connecting...</span>
+      </div>
+      <div class="telemetry-info">
+        <span id="lastSyncedTime">Last synced: --:--:--</span>
+        <button id="refreshBtn" class="btn btn-secondary" title="Force Immediate Refresh">↻ Sync</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Connection / Error Alert Banner -->
+  <div id="errorBanner" class="alert-banner hidden" role="alert">
+    <span class="alert-icon">⚠</span>
+    <span id="errorMessage" class="alert-text">Connection error. Retrying...</span>
+    <button id="retryBtn" class="btn btn-sm btn-retry">Retry Now</button>
+  </div>
+
+  <main class="main-container">
+    <!-- Department Filter Bar -->
+    <nav class="filter-nav" aria-label="Department filters">
+      <span class="filter-heading">Departments:</span>
+      <div id="departmentFilters" class="department-chips">
+        <button class="chip active" data-dept="All">
+          All <span class="chip-count" id="count-all">0</span>
+        </button>
+        <button class="chip" data-dept="product-management">
+          product-management <span class="chip-count" id="count-product-management">0</span>
+        </button>
+        <button class="chip" data-dept="development">
+          development <span class="chip-count" id="count-development">0</span>
+        </button>
+        <button class="chip" data-dept="qa-testing">
+          qa-testing <span class="chip-count" id="count-qa-testing">0</span>
+        </button>
+        <button class="chip" data-dept="finance">
+          finance <span class="chip-count" id="count-finance">0</span>
+        </button>
+        <button class="chip" data-dept="customer-service">
+          customer-service <span class="chip-count" id="count-customer-service">0</span>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Kanban Grid -->
+    <section class="kanban-grid">
+      <!-- TO DO Column -->
+      <div class="kanban-column" id="col-to_do" data-status="to_do">
+        <div class="column-header">
+          <div class="column-title-group">
+            <span class="column-indicator indicator-todo"></span>
+            <h2>TO DO</h2>
+          </div>
+          <span class="column-badge" id="badge-to_do">0</span>
+        </div>
+        <div class="card-list" id="list-to_do" role="list">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+
+      <!-- IN PROGRESS Column -->
+      <div class="kanban-column" id="col-in_progress" data-status="in_progress">
+        <div class="column-header">
+          <div class="column-title-group">
+            <span class="column-indicator indicator-progress"></span>
+            <h2>IN PROGRESS</h2>
+          </div>
+          <span class="column-badge" id="badge-in_progress">0</span>
+        </div>
+        <div class="card-list" id="list-in_progress" role="list">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+
+      <!-- DONE Column -->
+      <div class="kanban-column" id="col-done" data-status="done">
+        <div class="column-header">
+          <div class="column-title-group">
+            <span class="column-indicator indicator-done"></span>
+            <h2>DONE</h2>
+          </div>
+          <span class="column-badge" id="badge-done">0</span>
+        </div>
+        <div class="card-list" id="list-done" role="list">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

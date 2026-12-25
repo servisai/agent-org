@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Kanban Oversight Board</title>
+  <style>
+    :root {
+      --bg-main: #0f172a;
+      --bg-card: #1e293b;
+      --bg-column: #111827;
+      --border: #334155;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --p0: #ef4444;
+      --p1: #f97316;
+      --p2: #3b82f6;
+      --p3: #64748b;
+      --accent: #10b981;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    body {
+      background: var(--bg-main);
+      color: var(--text-main);
+      padding: 24px;
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 { font-size: 1.25rem; font-weight: 700; }
+    .pulse-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      padding: 4px 8px;
+      background: rgba(16, 185, 129, 0.15);
+      color: var(--accent);
+      border-radius: 9999px;
+      border: 1px solid rgba(16, 185, 129, 0.3);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      background: var(--accent);
+      border-radius: 50%;
+      box-shadow: 0 0 8px var(--accent);
+      animation: blink 2s infinite ease-in-out;
+    }
+    @keyframes blink {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+      flex-wrap: wrap;
+    }
+    select, button {
+      background: var(--bg-card);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 6px;
+      font-size: 0.875rem;
+      outline: none;
+    }
+    select:focus, button:hover { border-color: #60a5fa; cursor: pointer; }
+    .board-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 20px;
+      align-items: start;
+    }
+    .column {
+      background: var(--bg-column);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      min-height: 480px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .column-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.875rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .counter {
+      background: var(--bg-card);
+      color: var(--text-main);
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 0.75rem;
+      border: 1px solid var(--border);
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: #475569;
+    }
+    .card-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge-priority {
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: #fff;
+    }
+    .p0 { background: var(--p0); }
+    .p1 { background: var(--p1); }
+    .p2 { background: var(--p2); }
+    .p3 { background: var(--p3); }
+    .card-dept {
+      font-size: 0.7rem;
+      color: var(--text-muted);
+      background: rgba(255,255,255,0.05);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    .card-title {
+      font-size: 0.875rem;
+      font-weight: 500;
+      line-height: 1.35;
+    }
+    .card-footer {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      margin-top: 4px;
+    }
+    .empty-state {
+      color: var(--text-muted);
+      text-align: center;
+      font-size: 0.8rem;
+      padding: 40px 10px;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Agent Kanban Oversight</h1>
+      <span class="pulse-badge"><span class="dot"></span> Live Polling (5s)</span>
+    </div>
+    <div style="font-size: 0.8rem; color: var(--text-muted);" id="sync-time">
+      Last synced: Just now
+    </div>
+  </header>
+
+  <div class="controls">
+    <label style="font-size: 0.875rem; color: var(--text-muted);" for="deptFilter">Department:</label>
+    <select id="deptFilter" onchange="filterBoard()">
+      <option value="all">All Departments</option>
+      <option value="development">Development</option>
+      <option value="product-management">Product Management</option>
+      <option value="qa-testing">QA & Testing</option>
+      <option value="customer-service">Customer Service</option>
+    </select>
+    <button onclick="fetchItems()">Manual Refresh</button>
+  </div>
+
+  <div class="board-grid">
+    <!-- Column: To Do -->
+    <div class="column" id="col-todo">
+      <div class="column-header">
+        <span>To Do</span>
+        <span class="counter" id="count-todo">2</span>
+      </div>
+      <div class="cards-container" id="container-todo">
+        <div class="card" data-dept="development">
+          <div class="card-meta">
+            <span class="badge-priority p1">P1</span>
+            <span class="card-dept">development</span>
+          </div>
+          <div class="card-title">#58 Backpressure queue for webhook ingestion</div>
+          <div class="card-footer"><span>Updated: 5m ago</span></div>
+        </div>
+        <div class="card" data-dept="customer-service">
+          <div class="card-meta">
+            <span class="badge-priority p2">P2</span>
+            <span class="card-dept">customer-service</span>
+          </div>
+          <div class="card-title">#61 SLA auto-escalation rule review</div>
+          <div class="card-footer"><span>Updated: 30m ago</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Column: In Progress -->
+    <div class="column" id="col-in-progress">
+      <div class="column-header">
+        <span>In Progress</span>
+        <span class="counter" id="count-inprogress">2</span>
+      </div>
+      <div class="cards-container" id="container-inprogress">
+        <div class="card" data-dept="product-management">
+          <div class="card-meta">
+            <span class="badge-priority p1">P1</span>
+            <span class="card-dept">product-management</span>
+          </div>
+          <div class="card-title">#57 Create L2 PRD and wireframes for Web Kanban</div>
+          <div class="card-footer"><span>Updated: 1m ago</span></div>
+        </div>
+        <div class="card" data-dept="qa-testing">
+          <div class="card-meta">
+            <span class="badge-priority p0">P0</span>
+            <span class="card-dept">qa-testing</span>
+          </div>
+          <div class="card-title">#52 Playwright E2E matrix verification</div>
+          <div class="card-footer"><span>Updated: 12m ago</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Column: Done -->
+    <div class="column" id="col-done">
+      <div class="column-header">
+        <span>Done</span>
+        <span class="counter" id="count-done">1</span>
+      </div>
+      <div class="cards-container" id="container-done">
+        <div class="card" data-dept="product-management">
+          <div class="card-meta">
+            <span class="badge-priority p1">P1</span>
+            <span class="card-dept">product-management</span>
+          </div>
+          <div class="card-title">#46 Wiki integration configuration reference</div>
+          <div class="card-footer"><span>Updated: 2h ago</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function filterBoard() {
+      const dept = document.getElementById('deptFilter').value;
+      const cards = document.querySelectorAll('.card');
+      cards.forEach(card => {
+        if (dept === 'all' || card.getAttribute('data-dept') === dept) {
+          card.style.display = 'flex';
+        } else {
+          card.style.display = 'none';
+        }
+      });
+      updateCounters();
+    }
+
+    function updateCounters() {
+      ['todo', 'inprogress', 'done'].forEach(col => {
+        const container = document.getElementById('container-' + col);
+        const visibleCards = Array.from(container.querySelectorAll('.card')).filter(c => c.style.display !== 'none');
+        document.getElementById('count-' + col).innerText = visibleCards.length;
+      });
+    }
+
+    function fetchItems() {
+      const now = new Date();
+      document.getElementById('sync-time').innerText = 'Last synced: ' + now.toLocaleTimeString();
+    }
+
+    // Auto refresh tick every 5s
+    setInterval(fetchItems, 5000);
+  </script>
+</body>
+</html>
