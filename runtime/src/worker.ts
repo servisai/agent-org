@@ -594,7 +594,21 @@ async function finalizeTask(params: {
   }
 
   const ticketProvider = getTicketProvider(params.dept);
-  if (params.dept.trust_gates.routine_task === "human_yes") {
+  const hasDownstreamGate = handoffs.length > 0 || Boolean(sandboxSpec) || Boolean(deploySpec);
+
+  if (hasDownstreamGate) {
+    await getTicketProvider(params.dept).updateStatus({
+      department: params.dept.name,
+      taskId: params.taskId,
+      status: "review",
+    });
+    await upsertTask({
+      taskId: params.taskId,
+      department: params.dept.name,
+      channelId: params.channelId,
+      status: "waiting_approval",
+    });
+  } else if (params.dept.trust_gates.routine_task === "human_yes") {
     const gateId = await createApprovalGate({
       taskId: params.taskId,
       actionCategory: "routine_task",
