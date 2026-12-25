@@ -505,18 +505,32 @@ async function finalizeTask(params: {
 
   // Extract optional persistent UAT / Prod deployment block (development or PM release gate)
   let deploySpec: DeploySpec | null = null;
-  const deployMatch = slackText.match(/```deploy-env\s*([\s\S]*?)```/i);
+  const deployMatch =
+    slackText.match(/```deploy-env\s*([\s\S]*?)```/i) ??
+    slackText.match(/(?:^|\n)deploy-env\s*\n(\{[\s\S]*?\})/i);
   if (
     deployMatch?.[1] &&
     (params.dept.name === "development" || params.dept.name === "product-management")
   ) {
     try {
-      const parsed = JSON.parse(deployMatch[1].trim()) as DeploySpec;
-      if (parsed.appName && (parsed.env === "uat" || parsed.env === "prod")) {
-        deploySpec = parsed;
+      const parsed = JSON.parse(deployMatch[1].trim()) as Partial<DeploySpec>;
+      if (parsed.env === "uat" || parsed.env === "prod") {
+        const fallbackName = params.userText
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 32) || `app-${params.taskId}`;
+        deploySpec = {
+          appName: parsed.appName || fallbackName,
+          env: parsed.env,
+          mode: parsed.mode,
+          port: parsed.port,
+          ttlHours: parsed.ttlHours,
+          sourceTaskId: parsed.sourceTaskId,
+        };
         slackText =
           slackText.replace(deployMatch[0], "").trim() +
-          `\n\n:rocket: *Proposed ${parsed.env.toUpperCase()} Deploy* (\`${parsed.mode ?? "greenfield"}\`): \`${parsed.appName}\``;
+          `\n\n:rocket: *Proposed ${deploySpec.env.toUpperCase()} Deploy* (\`${deploySpec.mode ?? "greenfield"}\`): \`${deploySpec.appName}\``;
       }
     } catch {
       // Leave raw text if JSON is malformed
@@ -991,7 +1005,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
               taskId: qaTask.root_task_id,
               department: "product-management",
               channelId: qaTask.root_channel_id,
-              userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE \`deploy-env\` JSON block with "env": "uat", "port": 4100, and "sourceTaskId": "${devTaskId}".`,
+              userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"kanban-oversight-board","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
               requestedBy: "system:qa-passed",
             });
           }
