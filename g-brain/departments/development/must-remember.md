@@ -21,7 +21,10 @@
 - The runtime will gate execution behind human approval and run it inside an isolated Docker container.
 
 ## Persistent UAT & Prod Deployments
-- After sandbox tests pass, propose a persistent UAT deployment (or brownfield PR) using ONE `deploy-env` JSON block (human-gated):
+- **`sandbox-exec` is ephemeral (`--rm`)**: Never tell the user to open `http://localhost:3000` from `sandbox-exec` — nothing stays running after tests exit.
+- Respect `## QA WORKFLOW MODE`:
+  - In `pre_uat` mode (default): verify in `sandbox-exec` and hand off to `qa-testing` **first**; propose `deploy-env` (`env: "uat"`, `port: 4100`) only when asked to deploy to UAT after QA passes.
+  - In `uat_first` mode: include `deploy-env` (`env: "uat"`, `port: 4100`) alongside your handoff to `qa-testing`.
 ```deploy-env
 {
   "appName": "my-app",

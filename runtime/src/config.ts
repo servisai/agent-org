@@ -32,11 +32,13 @@ export const ENV = {
   gitToken: process.env.GIT_TOKEN ?? "",
   gitAuthorName: process.env.GIT_AUTHOR_NAME ?? "Agent Org Bot",
   gitAuthorEmail: process.env.GIT_AUTHOR_EMAIL ?? "agent-bot@example.com",
+  qaWorkflowMode: (process.env.QA_WORKFLOW_MODE ?? "pre_uat") as QaWorkflowMode,
 };
 
 export type TicketProviderName = "postgres" | "jira" | "linear" | "github";
 export type WikiProviderName = "gbrain" | "confluence" | "notion" | "outline";
 export type GitProviderName = "github" | "gitlab" | "bitbucket" | "generic";
+export type QaWorkflowMode = "pre_uat" | "uat_first";
 
 /** Detect the host's primary non-internal IPv4 address on the Wi-Fi / LAN. */
 export function getHostLanIp(): string {

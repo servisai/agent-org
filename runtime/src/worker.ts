@@ -349,6 +349,13 @@ async function formatContextPrompt(
   }
 
   if (dept.name === "development" || dept.name === "qa-testing") {
+    sections.push(
+      `## QA WORKFLOW MODE\nCurrent mode: **${ENV.qaWorkflowMode}**${
+        ENV.qaWorkflowMode === "pre_uat"
+          ? " (Pre-UAT Integration QA: Dev verifies in sandbox-exec and hands off to QA BEFORE deploy_uat; QA mounts Dev's workspace via `sourceWorkspace` at `/workspace/app` to test the real app.)"
+          : " (UAT-First: Dev proposes `deploy-env` for UAT first, and QA tests the live UAT URL.)"
+      }`
+    );
     if (envs.length > 0) {
       const envText = envs
         .map(
@@ -804,9 +811,17 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
       const targetChannelId = await resolveSlackChannelId(targetDept.channel);
       if (!targetChannelId) continue;
 
+      const safeSourceTaskId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const sourceWorkspaceHint =
+        ENV.qaWorkflowMode === "pre_uat" &&
+        payload.department === "development" &&
+        h.department === "qa-testing"
+          ? `\n\nSource Workspace (for \`sandbox-exec.sourceWorkspace\`): \`development/${safeSourceTaskId}\` (mounted at \`/workspace/app\`)`
+          : "";
+
       const posted = await slack.chat.postMessage({
         channel: targetChannelId,
-        text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}`,
+        text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}${sourceWorkspaceHint}`,
       });
       const newTaskId = posted.ts ?? `${Date.now()}`;
       await upsertTask({
@@ -821,7 +836,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         taskId: newTaskId,
         department: h.department,
         channelId: targetChannelId,
-        userText: `${h.title}\n\n${h.prompt}`,
+        userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
         requestedBy: `handoff:${payload.department}`,
       });
       dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);

@@ -12,6 +12,7 @@ const ALLOWED_IMAGES = new Set([
 
 export interface SandboxSpec {
   image?: string;
+  sourceWorkspace?: string; // e.g. "development/1798040760.537879" -> copied to /workspace/app
   files?: Record<string, string>;
   command: string;
 }
@@ -38,6 +39,23 @@ export function runInDockerSandbox(params: {
     safeTaskId
   );
   fs.mkdirSync(workspaceDir, { recursive: true });
+
+  // Optionally copy upstream department workspace (e.g. Dev's build) into /workspace/app
+  if (params.spec.sourceWorkspace) {
+    const workspacesRoot = path.resolve(ROOT_DIR, "workspaces");
+    const srcDir = path.resolve(workspacesRoot, params.spec.sourceWorkspace);
+    if (!srcDir.startsWith(workspacesRoot + path.sep)) {
+      throw new Error(`Invalid sourceWorkspace path: ${params.spec.sourceWorkspace}`);
+    }
+    if (fs.existsSync(srcDir)) {
+      const appDest = path.join(workspaceDir, "app");
+      fs.cpSync(srcDir, appDest, {
+        recursive: true,
+        filter: (src) =>
+          !src.includes(`${path.sep}node_modules`) && !src.includes(`${path.sep}.git`),
+      });
+    }
+  }
 
   // Stage files inside isolated workspace (prevent path traversal)
   for (const [relPath, content] of Object.entries(params.spec.files ?? {})) {

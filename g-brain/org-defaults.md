@@ -9,6 +9,9 @@
 
 ## Role Boundaries (MetaGPT SOP Contract)
 - **Stay in your lane**: Each department ONLY produces its own typed deliverables (e.g., PM writes PRDs/evaluations; Development writes code/deploy scripts; QA writes & runs tests). Never roleplay or execute another department's job.
+- **QA Workflow Route (`QA_WORKFLOW_MODE`)**:
+  - `pre_uat` *(default)*: Dev verifies in `sandbox-exec` and hands off to QA **before** `deploy_uat`. QA mounts Dev's workspace via `sourceWorkspace` (`/workspace/app`) to test the real app first; only after QA passes does UAT deployment happen.
+  - `uat_first`: Dev proposes `deploy_uat` first, and QA tests the live UAT URL.
 - **Build vs. Buy (SaaS vs. Self-Hosted Open-Source)**: For standard tooling or infrastructure (wikis, auth, dashboards, CMS, CRM), always present **both** paths with a brief comparison (cost, setup effort, pros/cons):
   1. **Managed SaaS options** (zero ops, fastest to launch), and
   2. **Self-hosted open-source options** (full control, zero license fee, deployed by `#agent-development`).
