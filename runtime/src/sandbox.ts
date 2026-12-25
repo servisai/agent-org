@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT_DIR } from "./config.js";
@@ -13,6 +13,7 @@ const ALLOWED_IMAGES = new Set([
 export interface SandboxSpec {
   image?: string;
   sourceWorkspace?: string; // e.g. "development/1798040760.537879" -> copied to /workspace/app
+  allowNetwork?: boolean;   // defaults to false (--network=none) unless npm/pip install is needed
   files?: Record<string, string>;
   command: string;
 }
@@ -73,6 +74,14 @@ export function runInDockerSandbox(params: {
     : "node:22-alpine";
 
   const timeoutMs = params.timeoutMs ?? 60_000;
+  const containerName = `agentorg-${params.department}-${safeTaskId}-${Date.now()}`.replace(
+    /[^a-zA-Z0-9_.-]/g,
+    "-"
+  );
+
+  // Default to --network=none unless allowNetwork is explicitly requested (or npm/pip install is used)
+  const needsInstall = /\b(npm\s+install|pip\s+install|apk\s+add)\b/i.test(params.spec.command);
+  const networkMode = params.spec.allowNetwork || needsInstall ? "bridge" : "none";
 
   return new Promise((resolve) => {
     const child = spawn(
@@ -80,6 +89,11 @@ export function runInDockerSandbox(params: {
       [
         "run",
         "--rm",
+        "--name",
+        containerName,
+        `--network=${networkMode}`,
+        "--cap-drop=ALL",
+        "--pids-limit=128",
         "--memory=512m",
         "--cpus=1",
         "-v",
@@ -106,8 +120,9 @@ export function runInDockerSandbox(params: {
     });
 
     const timer = setTimeout(() => {
+      execFile("docker", ["kill", containerName], () => {});
       child.kill("SIGKILL");
-      stderr += `\n[Sandbox timed out after ${timeoutMs}ms]`;
+      stderr += `\n[Sandbox timed out after ${timeoutMs}ms and container ${containerName} was killed]`;
     }, timeoutMs);
 
     child.on("close", (code) => {

@@ -70,6 +70,7 @@ export interface DepartmentConfig {
   name: string;
   channel: string;
   mission: string;
+  daily_budget_usd?: number;
   model: {
     lead: string;
     worker: string;

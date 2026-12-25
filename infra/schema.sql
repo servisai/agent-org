@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     root_task_id TEXT,
     root_channel_id TEXT,
     source_task_id TEXT,
-    status TEXT NOT NULL DEFAULT 'queued', -- queued | running | waiting_approval | done | failed
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued', -- queued | running | waiting_approval | done | failed | blocked
     summary TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

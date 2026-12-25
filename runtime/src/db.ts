@@ -13,6 +13,7 @@ export interface TaskRecord {
   root_task_id: string | null;
   root_channel_id: string | null;
   source_task_id: string | null;
+  attempt_count: number;
   status: string;
   summary: string | null;
 }
@@ -22,11 +23,19 @@ export async function getTask(taskId: string): Promise<TaskRecord | null> {
   return res.rows[0] ?? null;
 }
 
+export async function incrementTaskAttempt(taskId: string): Promise<number> {
+  const res = await db.query<{ attempt_count: number }>(
+    `UPDATE tasks SET attempt_count = attempt_count + 1, updated_at = NOW() WHERE task_id = $1 RETURNING attempt_count`,
+    [taskId]
+  );
+  return res.rows[0]?.attempt_count ?? 1;
+}
+
 export async function upsertTask(params: {
   taskId: string;
   department: string;
   channelId: string;
-  status: "queued" | "running" | "waiting_approval" | "done" | "failed";
+  status: "queued" | "running" | "waiting_approval" | "done" | "failed" | "blocked";
   summary?: string;
   parentTaskId?: string;
   rootTaskId?: string;
@@ -128,6 +137,13 @@ export async function createBoardItem(params: {
   status?: BoardStatus;
   priority?: "p0" | "p1" | "p2";
 }): Promise<BoardItem> {
+  if (params.taskId) {
+    const existing = await db.query<BoardItem>(
+      `SELECT * FROM board_items WHERE task_id = $1 LIMIT 1`,
+      [params.taskId]
+    );
+    if (existing.rows[0]) return existing.rows[0];
+  }
   const res = await db.query<BoardItem>(
     `
     INSERT INTO board_items (department, task_id, title, description, status, priority)

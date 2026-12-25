@@ -1,6 +1,7 @@
 name: product-management
 channel: "#agent-product-management"
 mission: "Research market/user needs, design UX flows and wireframes, and write crisp PRDs and acceptance criteria."
+daily_budget_usd: 5.0
 
 model:
   lead: "gemini-3.8-flash"

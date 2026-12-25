@@ -15,6 +15,7 @@ import {
   getDailyTokenSummary,
   getOrgCostBreakdown,
   getTask,
+  incrementTaskAttempt,
   listBoardItems,
   listEnvironments,
   recordTokenUsage,
@@ -34,22 +35,13 @@ import {
   WorkerSubtaskPayload,
 } from "./queue.js";
 import { runInDockerSandbox, SandboxSpec } from "./sandbox.js";
+import { resolveSlackChannelId } from "./slackChannels.js";
 
 interface HandoffItem {
   department: string;
   priority?: "p0" | "p1" | "p2";
   title: string;
   prompt: string;
-}
-
-async function resolveSlackChannelId(channelName: string): Promise<string | null> {
-  if (!ENV.slackBotToken) return null;
-  const clean = channelName.replace(/^#/, "");
-  const list = await slack.conversations.list({
-    types: "public_channel,private_channel",
-    limit: 200,
-  });
-  return list.channels?.find((c) => c.name === clean)?.id ?? null;
 }
 
 const departments = loadDepartments();
@@ -145,6 +137,7 @@ async function generateText(params: {
   taskId?: string;
   department: string;
 }): Promise<string> {
+  await assertWithinDailyBudget(params.department, params.model);
   if (params.model.startsWith("ollama:")) {
     const ollamaModel = params.model.slice("ollama:".length);
     try {
@@ -197,15 +190,24 @@ async function generateText(params: {
   return response.text ?? "";
 }
 
-const DAILY_BUDGET_USD: Record<string, number> = {
-  "product-management": 5.0,
-  development: 15.0,
-  "qa-testing": 10.0,
-  "customer-service": 5.0,
-  finance: 2.0,
-};
-
 const alertedToday = new Set<string>();
+
+function getDeptBudget(department: string): number | undefined {
+  return departments.get(department)?.daily_budget_usd;
+}
+
+async function assertWithinDailyBudget(department: string, model: string): Promise<void> {
+  if (model.startsWith("ollama:")) return;
+  const budget = getDeptBudget(department);
+  if (!budget) return;
+  const [summary] = await getDailyTokenSummary(department);
+  const spent = summary ? Number(summary.cost_usd) : 0;
+  if (spent >= budget) {
+    throw new Error(
+      `Daily budget exhausted for ${department}: spent $${spent.toFixed(4)} >= limit $${budget.toFixed(2)}`
+    );
+  }
+}
 
 async function trackUsage(params: {
   taskId?: string;
@@ -225,18 +227,14 @@ async function trackUsage(params: {
     estimatedCostUsd: estimateUsd(params.model, inputTokens, outputTokens),
   });
 
-  const budget = DAILY_BUDGET_USD[params.department];
+  const budget = getDeptBudget(params.department);
   const alertKey = `${new Date().toISOString().slice(0, 10)}:${params.department}`;
   if (budget && !alertedToday.has(alertKey) && ENV.slackBotToken) {
     const [summary] = await getDailyTokenSummary(params.department);
     const spent = summary ? Number(summary.cost_usd) : 0;
     if (spent >= budget * 0.8) {
       alertedToday.add(alertKey);
-      const list = await slack.conversations.list({
-        types: "public_channel,private_channel",
-        limit: 200,
-      });
-      const financeChannelId = list.channels?.find((c) => c.name === "agent-finance")?.id;
+      const financeChannelId = await resolveSlackChannelId(slack, "agent-finance");
       if (financeChannelId) {
         await slack.chat.postMessage({
           channel: financeChannelId,
@@ -478,8 +476,8 @@ async function finalizeTask(params: {
           slackText.replace(handoffMatch[0], "").trim() +
           `\n\n:arrow_right: *Proposed Downstream Handoffs*\n${listText}`;
       }
-    } catch {
-      // Leave raw text if JSON is malformed
+    } catch (err) {
+      slackText += `\n\n:warning: *Malformed \`handoffs\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -498,8 +496,8 @@ async function finalizeTask(params: {
           slackText.replace(sandboxMatch[0], "").trim() +
           `\n\n:gear: *Proposed Sandbox Command* (\`${parsed.image ?? "node:22-alpine"}\`): \`${parsed.command}\``;
       }
-    } catch {
-      // Leave raw text if JSON is malformed
+    } catch (err) {
+      slackText += `\n\n:warning: *Malformed \`sandbox-exec\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -532,8 +530,8 @@ async function finalizeTask(params: {
           slackText.replace(deployMatch[0], "").trim() +
           `\n\n:rocket: *Proposed ${deploySpec.env.toUpperCase()} Deploy* (\`${deploySpec.mode ?? "greenfield"}\`): \`${deploySpec.appName}\``;
       }
-    } catch {
-      // Leave raw text if JSON is malformed
+    } catch (err) {
+      slackText += `\n\n:warning: *Malformed \`deploy-env\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -861,7 +859,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
     for (const h of handoffs) {
       const targetDept = departments.get(h.department);
       if (!targetDept) continue;
-      const targetChannelId = await resolveSlackChannelId(targetDept.channel);
+      const targetChannelId = await resolveSlackChannelId(slack, targetDept.channel);
       if (!targetChannelId) continue;
 
       const safeSourceTaskId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -888,14 +886,18 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         rootChannelId,
         sourceTaskId: payload.taskId,
       });
-      await agentQueue.add("lead-task", {
-        kind: "lead-task",
-        taskId: newTaskId,
-        department: h.department,
-        channelId: targetChannelId,
-        userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
-        requestedBy: `handoff:${payload.department}`,
-      });
+      await agentQueue.add(
+        "lead-task",
+        {
+          kind: "lead-task",
+          taskId: newTaskId,
+          department: h.department,
+          channelId: targetChannelId,
+          userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
+          requestedBy: `handoff:${payload.department}`,
+        },
+        { jobId: `handoff-${payload.gateId}-${h.department}-${h.title.slice(0, 24).replace(/[^a-zA-Z0-9_-]/g, "")}` }
+      );
       dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);
     }
     if (payload.channelId && dispatched.length > 0) {
@@ -929,25 +931,50 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
 
       const dept = departments.get(payload.department);
       if (result.exitCode !== 0) {
+        const attempts = await incrementTaskAttempt(payload.taskId);
+        const MAX_SANDBOX_ATTEMPTS = 3;
+
         await getTicketProvider(dept).updateStatus({
           department: payload.department,
           taskId: payload.taskId,
           status: "blocked",
         });
+
+        if (attempts >= MAX_SANDBOX_ATTEMPTS) {
+          await upsertTask({
+            taskId: payload.taskId,
+            department: payload.department,
+            channelId: payload.channelId,
+            status: "blocked",
+          });
+          if (payload.channelId) {
+            await postThread(
+              payload.channelId,
+              payload.taskId,
+              `:octagonal_sign: Max sandbox retry attempts (${attempts}/${MAX_SANDBOX_ATTEMPTS}) reached — task marked *blocked*. Human intervention required.`
+            );
+          }
+          return;
+        }
+
         await upsertTask({
           taskId: payload.taskId,
           department: payload.department,
           channelId: payload.channelId,
           status: "running",
         });
-        await agentQueue.add("lead-task", {
-          kind: "lead-task",
-          taskId: payload.taskId,
-          department: payload.department,
-          channelId: payload.channelId,
-          userText: `Sandbox command failed (exit ${result.exitCode}): \`${spec.command}\`\n\nstdout:\n${result.stdout.slice(0, 1500)}\n\nstderr:\n${result.stderr.slice(0, 1500)}\n\nDiagnose this failure and either fix it via a new sandbox-exec or emit a handoffs ticket to the owning department.`,
-          requestedBy: "system:sandbox-failure",
-        });
+        await agentQueue.add(
+          "lead-task",
+          {
+            kind: "lead-task",
+            taskId: payload.taskId,
+            department: payload.department,
+            channelId: payload.channelId,
+            userText: `Sandbox command failed (attempt ${attempts}/${MAX_SANDBOX_ATTEMPTS}, exit ${result.exitCode}): \`${spec.command}\`\n\nstdout:\n${result.stdout.slice(0, 1500)}\n\nstderr:\n${result.stderr.slice(0, 1500)}\n\nDiagnose this failure and either fix it via a new sandbox-exec or emit a handoffs ticket to the owning department.`,
+            requestedBy: "system:sandbox-failure",
+          },
+          { jobId: `sandbox-retry-${payload.taskId}-${attempts}` }
+        );
       } else {
         await getTicketProvider(dept).updateStatus({
           department: payload.department,
@@ -995,19 +1022,31 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
             qaTask.root_task_id !== payload.taskId
           ) {
             const devTaskId = qaTask.parent_task_id ?? qaTask.source_task_id ?? "";
+            const devTask = devTaskId ? await getTask(devTaskId) : null;
+            const dynamicAppName =
+              (devTask?.summary ?? qaTask.summary ?? `app-${qaTask.root_task_id}`)
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, "-")
+                .replace(/^-|-$/g, "")
+                .slice(0, 32) || `app-${qaTask.root_task_id}`;
+
             await postThread(
               qaTask.root_channel_id,
               qaTask.root_task_id,
               `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\` · exit \`0\`). Handing back to *product-management* for Release Readiness Gate...`
             );
-            await agentQueue.add("lead-task", {
-              kind: "lead-task",
-              taskId: qaTask.root_task_id,
-              department: "product-management",
-              channelId: qaTask.root_channel_id,
-              userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"kanban-oversight-board","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
-              requestedBy: "system:qa-passed",
-            });
+            await agentQueue.add(
+              "lead-task",
+              {
+                kind: "lead-task",
+                taskId: qaTask.root_task_id,
+                department: "product-management",
+                channelId: qaTask.root_channel_id,
+                userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
+                requestedBy: "system:qa-passed",
+              },
+              { jobId: `qa-passed-${payload.taskId}` }
+            );
           }
         }
       }
@@ -1092,12 +1131,7 @@ async function handleDailyReport(payload: DailyReportPayload) {
   });
 
   if (ENV.slackBotToken) {
-    const clean = payload.channelName.replace(/^#/, "");
-    const list = await slack.conversations.list({
-      types: "public_channel,private_channel",
-      limit: 200,
-    });
-    const channelId = list.channels?.find((c) => c.name === clean)?.id;
+    const channelId = await resolveSlackChannelId(slack, payload.channelName);
     if (channelId) {
       await slack.chat.postMessage({ channel: channelId, text: report });
     }

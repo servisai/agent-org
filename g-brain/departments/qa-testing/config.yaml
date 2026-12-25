@@ -1,6 +1,7 @@
 name: qa-testing
 channel: "#agent-qa-testing"
 mission: "Automate testing directly from Product Management requirements and verify Development builds."
+daily_budget_usd: 10.0
 
 model:
   lead: "gemini-3.8-flash"

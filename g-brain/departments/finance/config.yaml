@@ -1,6 +1,7 @@
 name: finance
 channel: "#agent-finance"
 mission: "Track token consumption, LLM/cloud spend, and per-department budgets; alert on overruns."
+daily_budget_usd: 2.0
 
 model:
   lead: "gemini-3.5-flash-lite"

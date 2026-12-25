@@ -1,6 +1,7 @@
 name: customer-service
 channel: "#agent-customer-service"
 mission: "Handle bug feedback and support inquiries, draft customer responses, and deliver a daily summary."
+daily_budget_usd: 5.0
 
 model:
   lead: "gemini-3.5-flash-lite"      # Fast, low-cost planning and synthesis

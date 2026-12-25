@@ -1,6 +1,7 @@
 name: development
 channel: "#agent-development"
 mission: "Build software and apps from Product Management PRDs, maintain code quality, and ship testable builds."
+daily_budget_usd: 15.0
 
 model:
   lead: "gemini-3.8-flash"
