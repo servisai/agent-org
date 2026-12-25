@@ -5,20 +5,45 @@ export const db = new Pool({
   connectionString: ENV.databaseUrl,
 });
 
+export interface TaskRecord {
+  task_id: string;
+  department: string;
+  channel_id: string;
+  parent_task_id: string | null;
+  root_task_id: string | null;
+  root_channel_id: string | null;
+  source_task_id: string | null;
+  status: string;
+  summary: string | null;
+}
+
+export async function getTask(taskId: string): Promise<TaskRecord | null> {
+  const res = await db.query<TaskRecord>(`SELECT * FROM tasks WHERE task_id = $1`, [taskId]);
+  return res.rows[0] ?? null;
+}
+
 export async function upsertTask(params: {
   taskId: string;
   department: string;
   channelId: string;
   status: "queued" | "running" | "waiting_approval" | "done" | "failed";
   summary?: string;
+  parentTaskId?: string;
+  rootTaskId?: string;
+  rootChannelId?: string;
+  sourceTaskId?: string;
 }): Promise<void> {
   await db.query(
     `
-    INSERT INTO tasks (task_id, department, channel_id, status, summary)
-    VALUES ($1, $2, $3, $4, $5)
+    INSERT INTO tasks (task_id, department, channel_id, status, summary, parent_task_id, root_task_id, root_channel_id, source_task_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     ON CONFLICT (task_id) DO UPDATE SET
       status = EXCLUDED.status,
       summary = COALESCE(EXCLUDED.summary, tasks.summary),
+      parent_task_id = COALESCE(EXCLUDED.parent_task_id, tasks.parent_task_id),
+      root_task_id = COALESCE(EXCLUDED.root_task_id, tasks.root_task_id),
+      root_channel_id = COALESCE(EXCLUDED.root_channel_id, tasks.root_channel_id),
+      source_task_id = COALESCE(EXCLUDED.source_task_id, tasks.source_task_id),
       updated_at = NOW()
     `,
     [
@@ -27,6 +52,10 @@ export async function upsertTask(params: {
       params.channelId,
       params.status,
       params.summary ?? null,
+      params.parentTaskId ?? null,
+      params.rootTaskId ?? null,
+      params.rootChannelId ?? null,
+      params.sourceTaskId ?? null,
     ]
   );
 }

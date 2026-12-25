@@ -13,6 +13,7 @@ export interface DeploySpec {
   mode?: "greenfield" | "brownfield";
   port?: number;
   ttlHours?: number;
+  sourceTaskId?: string;
   repoUrl?: string;
   branch?: string;
   commitMessage?: string;
@@ -372,11 +373,13 @@ export async function runDeploy(params: {
     params.spec.mode ?? (process.env.TARGET_REPO_URL ? "brownfield" : "greenfield");
   const ttlHours = params.spec.ttlHours ?? 72;
 
+  const sourceTask = params.spec.sourceTaskId ?? params.taskId;
+
   if (mode === "brownfield") {
     return deployBrownfield({
       appName,
       env: params.spec.env,
-      taskId: params.taskId,
+      taskId: sourceTask,
       repoUrl: params.spec.repoUrl,
       branch: params.spec.branch,
       commitMessage: params.spec.commitMessage,
@@ -391,7 +394,7 @@ export async function runDeploy(params: {
   return deployGreenfield({
     appName,
     env: params.spec.env,
-    taskId: params.taskId,
+    taskId: sourceTask,
     port: safePort,
     ttlHours,
     files: params.spec.files,

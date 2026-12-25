@@ -14,6 +14,7 @@ import {
   createApprovalGate,
   getDailyTokenSummary,
   getOrgCostBreakdown,
+  getTask,
   listBoardItems,
   listEnvironments,
   recordTokenUsage,
@@ -502,10 +503,13 @@ async function finalizeTask(params: {
     }
   }
 
-  // Extract optional persistent UAT / Prod deployment block (development only)
+  // Extract optional persistent UAT / Prod deployment block (development or PM release gate)
   let deploySpec: DeploySpec | null = null;
   const deployMatch = slackText.match(/```deploy-env\s*([\s\S]*?)```/i);
-  if (deployMatch?.[1] && params.dept.name === "development") {
+  if (
+    deployMatch?.[1] &&
+    (params.dept.name === "development" || params.dept.name === "product-management")
+  ) {
     try {
       const parsed = JSON.parse(deployMatch[1].trim()) as DeploySpec;
       if (parsed.appName && (parsed.env === "uat" || parsed.env === "prod")) {
@@ -804,6 +808,10 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
 
   if (payload.actionCategory === "handoff") {
     const handoffs = (payload.payload.handoffs as HandoffItem[] | undefined) ?? [];
+    const sourceTask = await getTask(payload.taskId);
+    const rootTaskId = sourceTask?.root_task_id ?? payload.taskId;
+    const rootChannelId = sourceTask?.root_channel_id ?? payload.channelId;
+
     const dispatched: string[] = [];
     for (const h of handoffs) {
       const targetDept = departments.get(h.department);
@@ -830,6 +838,10 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         channelId: targetChannelId,
         status: "queued",
         summary: h.title,
+        parentTaskId: payload.taskId,
+        rootTaskId,
+        rootChannelId,
+        sourceTaskId: payload.taskId,
       });
       await agentQueue.add("lead-task", {
         kind: "lead-task",
@@ -903,6 +915,31 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           channelId: payload.channelId,
           status: "done",
         });
+
+        // Release Readiness Gate: notify originating PM thread when pre_uat QA passes
+        if (payload.department === "qa-testing" && ENV.qaWorkflowMode === "pre_uat") {
+          const qaTask = await getTask(payload.taskId);
+          if (
+            qaTask?.root_task_id &&
+            qaTask?.root_channel_id &&
+            qaTask.root_task_id !== payload.taskId
+          ) {
+            const devTaskId = qaTask.parent_task_id ?? qaTask.source_task_id ?? "";
+            await postThread(
+              qaTask.root_channel_id,
+              qaTask.root_task_id,
+              `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\` · exit \`0\`). Handing back to *product-management* for Release Readiness Gate...`
+            );
+            await agentQueue.add("lead-task", {
+              kind: "lead-task",
+              taskId: qaTask.root_task_id,
+              department: "product-management",
+              channelId: qaTask.root_channel_id,
+              userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE \`deploy-env\` JSON block with "env": "uat", "port": 4100, and "sourceTaskId": "${devTaskId}".`,
+              requestedBy: "system:qa-passed",
+            });
+          }
+        }
       }
     }
     return;

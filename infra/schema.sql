@@ -21,6 +21,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, -- Slack thread_ts
     department TEXT NOT NULL,
     channel_id TEXT NOT NULL,
+    parent_task_id TEXT,
+    root_task_id TEXT,
+    root_channel_id TEXT,
+    source_task_id TEXT,
     status TEXT NOT NULL DEFAULT 'queued', -- queued | running | waiting_approval | done | failed
     summary TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
