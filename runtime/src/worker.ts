@@ -563,18 +563,35 @@ async function finalizeTask(params: {
   }
 
   if (sandboxSpec) {
-    const gateId = await createApprovalGate({
-      taskId: params.taskId,
-      actionCategory: "sandbox_exec",
-      payload: { department: params.dept.name, spec: sandboxSpec },
-    });
-    await postApprovalPrompt({
-      channelId: params.channelId,
-      threadTs: params.taskId,
-      gateId,
-      category: "sandbox_exec",
-      preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``,
-    });
+    if (params.dept.trust_gates.sandbox_exec === "auto") {
+      await postThread(
+        params.channelId,
+        params.taskId,
+        `:gear: Running automatically in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``
+      );
+      await agentQueue.add("execute-approved-action", {
+        kind: "execute-approved-action",
+        taskId: params.taskId,
+        department: params.dept.name,
+        channelId: params.channelId,
+        gateId: 0,
+        actionCategory: "sandbox_exec",
+        payload: { department: params.dept.name, spec: sandboxSpec },
+      });
+    } else {
+      const gateId = await createApprovalGate({
+        taskId: params.taskId,
+        actionCategory: "sandbox_exec",
+        payload: { department: params.dept.name, spec: sandboxSpec },
+      });
+      await postApprovalPrompt({
+        channelId: params.channelId,
+        threadTs: params.taskId,
+        gateId,
+        category: "sandbox_exec",
+        preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``,
+      });
+    }
   }
 
   if (deploySpec) {

@@ -13,7 +13,8 @@ schedule:
 
 trust_gates:
   save_lesson: "human_yes"
-  routine_task: "human_yes"
+  routine_task: "auto"
+  sandbox_exec: "auto"
   lesson_to_rule: "human_yes"
   publish_external: "human_yes"
   spend_money: "human_yes"

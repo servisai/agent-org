@@ -87,6 +87,7 @@ export interface DepartmentConfig {
     lesson_to_rule: TrustPolicy;
     publish_external: TrustPolicy;
     spend_money: TrustPolicy;
+    sandbox_exec?: TrustPolicy;
   };
 }
 
