@@ -44,10 +44,16 @@ function stageFiles(dir: string, files: Record<string, string>) {
   }
 }
 
-/** Auto-create a private GitHub repo for greenfield apps when GIT_TOKEN is set. */
+/** Auto-create a private GitHub repo under GIT_ORG when GIT_TOKEN is set (never personal /user/repos). */
 async function ensureGithubRepo(appName: string): Promise<string | undefined> {
   const token = ENV.gitToken;
-  if (!token || ENV.gitProvider !== "github") return undefined;
+  const owner = ENV.gitOrg.trim();
+  if (!token || ENV.gitProvider !== "github" || !owner) {
+    if (token && !owner) {
+      console.warn("GIT_ORG is not set; skipping repo auto-create to avoid creating under personal account.");
+    }
+    return undefined;
+  }
 
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -55,26 +61,13 @@ async function ensureGithubRepo(appName: string): Promise<string | undefined> {
     "Content-Type": "application/json",
   };
 
-  let owner = ENV.gitOrg;
-  if (!owner) {
-    const meResp = await fetch("https://api.github.com/user", { headers });
-    if (!meResp.ok) return undefined;
-    const me = (await meResp.json()) as { login?: string };
-    if (!me.login) return undefined;
-    owner = me.login;
-  }
-
   const checkResp = await fetch(`https://api.github.com/repos/${owner}/${appName}`, { headers });
   if (checkResp.ok) {
     const existing = (await checkResp.json()) as { clone_url?: string };
     return existing.clone_url;
   }
 
-  const createUrl = ENV.gitOrg
-    ? `https://api.github.com/orgs/${ENV.gitOrg}/repos`
-    : "https://api.github.com/user/repos";
-
-  const createResp = await fetch(createUrl, {
+  const createResp = await fetch(`https://api.github.com/orgs/${owner}/repos`, {
     method: "POST",
     headers,
     body: JSON.stringify({
