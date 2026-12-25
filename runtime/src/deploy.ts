@@ -433,6 +433,26 @@ async function deployBrownfield(params: {
   };
 }
 
+export async function commitDevSandboxToPr(params: {
+  appName: string;
+  taskId: string;
+  commitMessage?: string;
+}): Promise<{ repoUrl?: string; branch?: string; gitSha?: string; prUrl?: string }> {
+  const appName = safeAppName(params.appName);
+  const repoUrl = ENV.targetRepoUrl || (await ensureGithubRepo(appName));
+  if (!repoUrl) return {};
+
+  const res = await deployBrownfield({
+    appName,
+    env: "uat",
+    taskId: params.taskId,
+    repoUrl,
+    commitMessage: params.commitMessage,
+    ttlHours: 72,
+  });
+  return { repoUrl, prUrl: res.prUrl, branch: `agent/${params.taskId.replace(/[^a-zA-Z0-9._-]/g, "-")}` };
+}
+
 export async function runDeploy(params: {
   taskId: string;
   spec: DeploySpec;

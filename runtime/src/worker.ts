@@ -20,7 +20,7 @@ import {
   recordTokenUsage,
   upsertTask,
 } from "./db.js";
-import { DeploySpec, runDeploy } from "./deploy.js";
+import { commitDevSandboxToPr, DeploySpec, runDeploy } from "./deploy.js";
 import { getTicketProvider } from "./integrations/tickets.js";
 import { getWikiProvider } from "./integrations/wiki.js";
 import {
@@ -946,6 +946,31 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           channelId: payload.channelId,
           status: "done",
         });
+
+        // Commit Dev's verified sandbox code to a feature branch & PR immediately
+        if (payload.department === "development" && (ENV.gitToken || ENV.targetRepoUrl)) {
+          const devTask = await getTask(payload.taskId);
+          const appName = (devTask?.summary ?? `app-${payload.taskId}`)
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "")
+            .slice(0, 40) || `app-${payload.taskId}`;
+          const prRes = await commitDevSandboxToPr({
+            appName,
+            taskId: payload.taskId,
+            commitMessage: `feat(${appName}): ${devTask?.summary ?? payload.taskId} [task:${payload.taskId}]`,
+          }).catch((err) => {
+            console.warn("Dev feature-branch PR failed:", err);
+            return null;
+          });
+          if (prRes?.prUrl || prRes?.branch) {
+            await postThread(
+              payload.channelId,
+              payload.taskId,
+              `:git: Committed Dev code to branch \`${prRes.branch}\`${prRes.prUrl ? ` · PR: ${prRes.prUrl}` : ""}`
+            );
+          }
+        }
 
         // Release Readiness Gate: notify originating PM thread when pre_uat QA passes
         if (payload.department === "qa-testing" && ENV.qaWorkflowMode === "pre_uat") {
