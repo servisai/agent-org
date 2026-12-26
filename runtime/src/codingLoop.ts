@@ -7,10 +7,13 @@ import {
   coverageProblems,
   ensureChecklist,
   loadSpec,
+  parseTestReview,
   readBrowserEvidence,
   readTestResults,
   renderChecklist,
   specForPrompt,
+  TestGap,
+  testReviewPrompt,
   TestResults,
   Untested,
 } from "./acceptance.js";
@@ -208,7 +211,7 @@ const QA_CHECKLIST_PROTOCOL = `
 
 ## ACCEPTANCE CHECKS
 The task ends with numbered checks (AC-1, AC-2, ...) taken from the specification. The runtime reads your test output and decides:
-- Every check needs its own test with the id in the test name, e.g. test("AC-3 blank amount shows a warning", ...). Assert the exact result the check states, not what the code happens to do.
+- Every check needs its own test with the id in the test name, e.g. test("AC-3 blank amount shows a warning", ...). Assert the exact result the check states, not what the code happens to do. When a check names several values, limits or fields, test each of them. A reviewer compares every test with its check before a pass counts.
 - 'pass' needs a passing test for every check in one run, so run all your test files together.
 - 'fail' also needs a run that tests every check, so Development gets all defects at once. A failing test for a real mismatch is the right outcome: keep it.
 - run_sandbox reports which checks passed, failed or have no test yet.`;
@@ -334,6 +337,8 @@ const DEFAULT_MAX_TURNS = 40;
 const GRACE_TURNS = 3;
 /** From this many turns left on, tool results tell the model to wrap up. */
 const LOW_TURNS = 5;
+/** How often a QA pass may be sent back because tests cover only part of their check. */
+const MAX_TEST_REVIEWS = 2;
 const LOAD_FAILED_HINT =
   "The test runner could not load its target, so no test ran. Pass test files or a quoted glob, e.g. `node --test \"tests/**/*.test.js\"`, not a directory.";
 const MAX_WRITE_BYTES = 200_000;
@@ -466,6 +471,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   const trace: string[] = [];
   let totalIn = 0;
   let totalOut = 0;
+  let turns = 0;
 
   const workspaceDir = workspaceDirFor(params.department, params.taskId);
   fs.mkdirSync(workspaceDir, { recursive: true });
@@ -585,24 +591,19 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     }
   }
 
+  /** One question outside the tool conversation, within the same budget. */
+  async function ask(prompt: string): Promise<string> {
+    await params.beforeTurn?.(turns);
+    const resp = await generate({ model: params.model, contents: [{ role: "user", parts: [{ text: prompt }] }], tools: [] });
+    const billed = billedTokens(resp.usage ?? {});
+    totalIn += billed.input;
+    totalOut += billed.output;
+    await params.onUsage?.(resp.usage ?? {});
+    return resp.parts.map((p) => (typeof p.text === "string" && !p.thought ? p.text : "")).join("");
+  }
+
   if (spec) {
-    checklist = await ensureChecklist({
-      devTaskId: String(params.specTaskId),
-      spec,
-      ask: async (prompt) => {
-        await params.beforeTurn?.(0);
-        const resp = await generate({
-          model: params.model,
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          tools: [],
-        });
-        const billed = billedTokens(resp.usage ?? {});
-        totalIn += billed.input;
-        totalOut += billed.output;
-        await params.onUsage?.(resp.usage ?? {});
-        return resp.parts.map((p) => (typeof p.text === "string" && !p.thought ? p.text : "")).join("");
-      },
-    });
+    checklist = await ensureChecklist({ devTaskId: String(params.specTaskId), spec, ask });
     if (checklist.fallback) notes.push("The specification could not be split into checks; one check per requirement is used.");
     if (checklist.checks.length === 0) checklist = null;
   }
@@ -629,7 +630,6 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     },
   ];
 
-  let turns = 0;
   let nudges = 0;
   let emptyResponses = 0;
   let dirty = false;
@@ -827,6 +827,33 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   }
 
   let refusedPartialFail = false;
+  let testReviews = 0;
+
+  /**
+   * A passing test named after a check proves nothing about the parts it leaves out, so a fresh look
+   * compares each test with its check. Bounded: what is still open after that is shown to the humans.
+   */
+  async function reviewTests(untested: Untested[]): Promise<{ refusal?: string; open: TestGap[] }> {
+    const checks = (checklist?.checks ?? []).filter((c) => !untested.some((u) => u.id === c.id));
+    if (checks.length === 0) return { open: [] };
+    const gaps = parseTestReview(
+      await ask(testReviewPrompt(checks, collectSnapshot(path.join(workspaceDir, "tests"), 150_000))),
+      checks
+    );
+    if (!gaps) {
+      notes.push("The review of QA's tests gave no usable answer, so the tests were not double-checked.");
+      return { open: [] };
+    }
+    if (gaps.length === 0 || testReviews >= MAX_TEST_REVIEWS) return { open: gaps };
+    testReviews++;
+    return {
+      open: gaps,
+      refusal:
+        `Cannot pass yet: a review found tests that cover only part of their check. Extend them, run all tests again, then finish. ` +
+        `If a point below is wrong, leave that test as it is. If the app fails an extended test, that is a defect.\n` +
+        gaps.map((g) => `- ${g.id}: ${g.missing}`).join("\n"),
+    };
+  }
 
   /** For the people and the PM who read the verdict: what was tested, and what was not. */
   function coverageReport(run: RunRecord, untested: Untested[]): string {
@@ -836,7 +863,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     const inBrowser = checks.filter((c) => run.results.passed.has(c.id) && run.browser.has(c.id)).length;
     const gaps = untested.filter((u) => !run.results.passed.has(u.id));
     return (
-      `\n\n_Acceptance checks:_ ${passed} of ${checks.length} passed, ${inBrowser} of them in a browser.` +
+      `_Acceptance checks:_ ${passed} of ${checks.length} passed, ${inBrowser} of them in a browser.` +
       (gaps.length
         ? `\n:warning: *Not tested:*\n${gaps
             .map((u) => `- ${u.id} ${checks.find((c) => c.id === u.id)?.text ?? ""} (${u.reason})`)
@@ -845,7 +872,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     );
   }
 
-  function finishTool(args: Record<string, unknown>): ToolOutcome {
+  async function finishTool(args: Record<string, unknown>): Promise<ToolOutcome> {
     const summary = String(args.summary ?? "").trim() || "(no summary)";
 
     if (!isQa) {
@@ -915,7 +942,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           passed: false,
           defect: true,
           failureKind: "defects_found",
-          summary: `${summary}\n\n## Defects\n${defects}${coverageReport(run, untested)}`,
+          summary: `${summary}\n\n## Defects\n${defects}\n\n${coverageReport(run, untested)}`.trim(),
         }),
       };
     }
@@ -930,6 +957,8 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     if (problems.length > 0) {
       return { result: { error: `Cannot pass yet: ${problems.join("; ")}.` } };
     }
+    const review = await reviewTests(untested);
+    if (review.refusal) return { result: { error: review.refusal } };
     if (devVerification && hashTree(appDir) !== devVerification.treeHash) {
       return {
         result: { ok: true },
@@ -945,9 +974,18 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       result: { ok: true },
       done: finishResult({
         passed: true,
-        summary: `${summary}\n\n_QA evidence:_ \`${lastRun?.command}\` · ${lastRun?.tests} tests · Dev baseline \`${baseline?.command}\` · ${baseline?.tests} tests${lastRun ? coverageReport(lastRun, untested) : ""}${
-          notes.length ? `\n\n${notes.map((n) => `:warning: ${n}`).join("\n")}` : ""
-        }`,
+        // The runtime's own findings come first: readers may see only the start of a long report
+        summary: [
+          lastRun ? coverageReport(lastRun, untested) : "",
+          review.open.length
+            ? `:warning: *Possibly tested only in part:*\n${review.open.map((g) => `- ${g.id}: ${g.missing}`).join("\n")}`
+            : "",
+          notes.map((n) => `:warning: ${n}`).join("\n"),
+          `_QA evidence:_ \`${lastRun?.command}\` · ${lastRun?.tests} tests · Dev baseline \`${baseline?.command}\` · ${baseline?.tests} tests`,
+          summary,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
       }),
     };
   }

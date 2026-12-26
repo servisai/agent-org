@@ -10,6 +10,7 @@ import {
   ensureChecklist,
   loadSpec,
   parseChecklist,
+  parseTestReview,
   readBrowserEvidence,
   readTestResults,
   saveSpec,
@@ -50,21 +51,39 @@ test("parseChecklist numbers the checks and reports requirements without one", (
   assert.equal(parseChecklist("sorry", "REQ-1").list, null);
 });
 
-test("the checklist is asked for again when a requirement is missing, then reused until the specification changes", async () => {
+test("a second look adds missed rules, and the list is reused until the specification changes", async () => {
+  const spec = "## Goals\nShow a hint when cents are rounded.\n## Requirements\nREQ-1 x\nREQ-2 y";
   const prompts: string[] = [];
-  const replies = [reply([{ req: "REQ-1", text: "a" }]), reply([{ req: "REQ-1", text: "a" }, { req: "REQ-2", text: "b" }])];
   const ask = async (p: string) => {
     prompts.push(p);
-    return replies[(prompts.length - 1) % 2];
+    return prompts.length % 2 === 1
+      ? reply([{ req: "REQ-1", text: "a" }])
+      : JSON.stringify({ missing: [{ req: "", text: "A hint appears when cents are rounded" }] });
   };
-  saveSpec("d1", "REQ-1 x REQ-2 y");
-  const first = await ensureChecklist({ devTaskId: "d1", spec: "REQ-1 x REQ-2 y", ask });
-  assert.equal(first.checks.length, 2);
-  assert.match(prompts[1], /no check for REQ-2/);
-  await ensureChecklist({ devTaskId: "d1", spec: "REQ-1 x REQ-2 y", ask });
+  const first = await ensureChecklist({ devTaskId: "d1", spec, ask });
+  assert.deepEqual(first.checks.map((c) => c.id), ["AC-1", "AC-2"]);
+  assert.match(first.checks[1].text, /hint appears/);
+  assert.match(prompts[1], /No check refers to REQ-2/);
+  assert.match(first.decisions.join(), /No check covers REQ-2/); // still open after the second look, so say so
+  assert.deepEqual(await ensureChecklist({ devTaskId: "d1", spec, ask }), first);
   assert.equal(prompts.length, 2);
-  await ensureChecklist({ devTaskId: "d1", spec: "REQ-1 x REQ-2 changed", ask });
+  await ensureChecklist({ devTaskId: "d1", spec: `${spec} changed`, ask });
   assert.equal(prompts.length, 4);
+});
+
+test("an unusable second look keeps the first list", async () => {
+  const replies = ["no json", reply([{ req: "REQ-1", text: "a" }]), "nothing"];
+  const list = await ensureChecklist({ devTaskId: "d3", spec: "REQ-1 x", ask: async () => String(replies.shift()) });
+  assert.equal(list.checks.length, 1);
+  assert.equal(list.fallback, undefined);
+});
+
+test("parseTestReview keeps gaps for known checks only", () => {
+  const checks: Check[] = [{ id: "AC-1", req: "", text: "t", ui: true }];
+  const gaps = JSON.stringify({ gaps: [{ id: "ac-1", missing: "try 101" }, { id: "AC-9", missing: "x" }, { id: "AC-1", missing: "" }, null] });
+  assert.deepEqual(parseTestReview(gaps, checks), [{ id: "AC-1", missing: "try 101" }]);
+  assert.deepEqual(parseTestReview('{"gaps":[]}', checks), []);
+  assert.equal(parseTestReview("looks good", checks), null);
 });
 
 test("an unusable reply falls back to one check per requirement", async () => {
