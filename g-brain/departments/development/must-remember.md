@@ -15,6 +15,7 @@ You do not emit `sandbox-exec`, `handoffs` or `deploy-env` blocks. You work in a
 - **Tests are mandatory.** Write automated tests that exercise real behaviour: API status codes and bodies, state changes persisting, validation errors (400/404), empty states. A test that asserts `true` is worthless and will be caught by QA.
 - **Verification is decided by the runtime, not by you.** `finish` is accepted only when your last `run_sandbox` command is a recognised test runner (`node --test`, `npm test`, `pytest`, `vitest`, ...), exited 0, **executed at least one test**, and no file changed since. Commands like `echo ok` or `ls` never count.
 - **Network**: `run_sandbox` is offline. Only `install_dependencies` (fixed `npm ci` / `npm install --ignore-scripts`) has network. Prefer dependency-free Node (built-in `http`, `node:test`, `fetch`) when it is good enough; if you need packages, write `package.json` first. Packages whose install scripts are required (native builds, browser downloads) will not work.
+- **Every build must be deployable.** UAT starts it with `npm start` and sets `PORT`. Put a `package.json` with a `start` script in the workspace root, even without dependencies (or a `Dockerfile` for other stacks), and listen on `process.env.PORT` on all interfaces. `finish` is refused otherwise. Do not write `docker-compose.yml`; the runtime generates it and picks the port.
 - You cannot read or write `.factory/`, `node_modules/` or `.git/`.
 
 ## What happens after you finish

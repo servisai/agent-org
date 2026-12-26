@@ -12,6 +12,7 @@ import {
   readVerification,
   resolveInside,
   resolveSourceWorkspace,
+  runnerFailedToLoad,
   WorkspaceNotFoundError,
   workspaceDirFor,
   writeVerification,
@@ -187,4 +188,18 @@ test("looksLikeTestRunner", () => {
 
 test("sanity: this machine has the node we test with", () => {
   assert.ok(execFileSync(process.execPath, ["--version"]).toString().startsWith("v"));
+});
+
+test("runnerFailedToLoad: real node output for a directory target, but not for a missing dependency", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agentorg-load-"));
+  fs.mkdirSync(path.join(dir, "tests"));
+  fs.writeFileSync(path.join(dir, "tests", "dep.test.js"), 'require("not-installed-anywhere");');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const run = (arg: string) => {
+    const r = spawnSync(process.execPath, ["--test", arg], { cwd: dir, encoding: "utf-8", env });
+    return `${r.stdout}\n${r.stderr}`;
+  };
+  assert.equal(runnerFailedToLoad(run("tests/")), true);
+  assert.equal(runnerFailedToLoad(run("tests/dep.test.js")), false);
 });

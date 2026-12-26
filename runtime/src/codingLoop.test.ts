@@ -542,3 +542,84 @@ test("QA happy path records evidence for both the Dev baseline and QA's own run"
   assert.match(res.summary, /Dev baseline `node --test` · 3 tests/);
   assert.deepEqual(seen.tools[0], ["list_files", "read_file", "write_file", "run_sandbox", "finish"]);
 });
+
+// ------------------------------------------------------------------------------------------------
+// Recovering from bad model output and bad commands
+// ------------------------------------------------------------------------------------------------
+
+/** Like scripted(), but refuses an empty turn in the history the way the Gemini API does. */
+function strict(turns: Part[][], seen: Seen): GenerateFn {
+  const inner = scripted(turns, seen);
+  return async (args) => {
+    for (const c of args.contents) assert.ok(c.parts.length > 0, "contents.parts must not be empty");
+    const r = await inner(args);
+    return r.parts.length ? r : { ...r, finishReason: "MALFORMED_FUNCTION_CALL" };
+  };
+}
+
+test("an empty model reply is retried and never sent back as an empty turn", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    generate: strict(
+      [[], [call("write_file", { path: "a.js", content: "1" })], [], [call("run_sandbox", { command: "node --test" })], [call("finish", { summary: "ok" })]],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(res.passed, true);
+});
+
+test("a model that only returns empty replies ends as empty_response, with the reason", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({ ...baseDev(id("dev")), generate: strict([[]], seen), runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: "" })) });
+  assert.equal(res.failureKind, "empty_response");
+  assert.match(res.summary, /MALFORMED_FUNCTION_CALL/);
+  assert.equal(res.turns, 4);
+});
+
+test("QA: a test command that cannot load its target is not evidence of a defect", async () => {
+  const seen = newSeen();
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const LOAD_ERROR = "# Error: Cannot find module '/workspace/tests'\n#   code: 'MODULE_NOT_FOUND',\n#   requireStack: []\nnot ok 1 - tests\n# tests 1\n# fail 1\n";
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "tests/a.test.js", content: "// t" })],
+        [call("run_sandbox", { command: "node --test tests/" })],
+        [call("finish", { verdict: "fail", summary: "broken", defects: "suite fails" })],
+        [call("run_sandbox", { command: 'node --test "tests/**/*.test.js"' })],
+        [call("finish", { verdict: "pass", summary: "good" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) => (spec.command.endsWith("tests/") ? { exitCode: 1, out: LOAD_ERROR } : { exitCode: 0, out: TAP(3) })),
+  });
+  assert.match(String(seen.responses[1].hint), /not a directory/);
+  assert.match(String(seen.responses[2].error), /not evidence of a defect/);
+  assert.equal(res.passed, true);
+});
+
+test("Dev: requireDeployable refuses a build UAT could not start", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    requireDeployable: true,
+    generate: scripted(
+      [
+        [call("write_file", { path: "server.js", content: "// app" })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { summary: "done" })],
+        [call("write_file", { path: "package.json", content: '{"scripts":{"start":"node server.js"}}' })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { summary: "done" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.match(String(seen.responses[2].error), /package\.json with a `start` script/);
+  assert.equal(res.passed, true);
+});

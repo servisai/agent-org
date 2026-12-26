@@ -329,6 +329,31 @@ export function countTestsExecuted(output: string): number {
 const RUNNER_RE =
   /(\bnode\s+(?:--[\w-]+(?:=\S+)?\s+)*--test\b|\bnpm\s+(?:run\s+)?(?:test|verify)\b|\bpnpm\s+(?:run\s+)?test\b|\byarn\s+test\b|\bnpx\s+(?:vitest|jest|mocha)\b|\b(?:vitest|jest|mocha|pytest)\b|\bpython3?\s+-m\s+(?:unittest|pytest)\b)/i;
 
+/**
+ * True when the runner never loaded a test file, e.g. `node --test tests/` on Node 22, which treats
+ * the directory as a module. Node reports that as one failed test, but it says nothing about the
+ * code. A missing module *inside* a loaded file has a non-empty requireStack and is not matched.
+ */
+export function runnerFailedToLoad(output: string): boolean {
+  return /Cannot find module '[^']+'/.test(output) && /requireStack: \[\]/.test(output);
+}
+
+/** What stops a workspace from being deployed by deploy.ts (empty = deployable). */
+export function deployabilityProblems(dir: string): string[] {
+  if (["Dockerfile", "docker-compose.yml"].some((f) => fs.existsSync(path.join(dir, f)))) return [];
+  const pkgFile = path.join(dir, "package.json");
+  if (!fs.existsSync(pkgFile)) {
+    return ["the build cannot be deployed: add a package.json with a `start` script (or a Dockerfile) in the workspace root"];
+  }
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf-8")) as { scripts?: { start?: unknown } };
+    if (typeof pkg.scripts?.start === "string" && pkg.scripts.start.trim()) return [];
+    return ["the build cannot be deployed: package.json has no `start` script"];
+  } catch {
+    return ["the build cannot be deployed: package.json is not valid JSON"];
+  }
+}
+
 /** A command only counts as verification if it invokes a recognisable test runner. */
 export function looksLikeTestRunner(command: string): boolean {
   return RUNNER_RE.test(command);

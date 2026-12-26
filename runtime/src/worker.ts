@@ -13,18 +13,18 @@ import { generateWithRetry } from "./llm.js";
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
-  findDevTaskForRoot,
   getDailyTokenSummary,
   getOrgCostBreakdown,
   getTask,
   incrementTaskAttempt,
   listBoardItems,
+  listDevTasksForRoot,
   listEnvironments,
   recordTokenUsage,
   resetTaskAttempt,
   upsertTask,
 } from "./db.js";
-import { commitDevSandboxToPr, DeploySpec, runDeploy } from "./deploy.js";
+import { commitDevSandboxToPr, DeploySpec, pickDeploySource, runDeploy } from "./deploy.js";
 import { getTicketProvider } from "./integrations/tickets.js";
 import { getWikiProvider } from "./integrations/wiki.js";
 import {
@@ -37,6 +37,8 @@ import {
   redisConnection,
   WorkerSubtaskPayload,
 } from "./queue.js";
+import { followUpJobId } from "./jobIds.js";
+import { redactSecrets } from "./redact.js";
 import { runInDockerSandbox, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
@@ -65,6 +67,7 @@ interface SynthesizePayload {
   department: string;
   channelId: string;
   userText: string;
+  releaseSourceTaskId?: string;
 }
 
 interface PlanOutput {
@@ -413,6 +416,7 @@ async function finalizeTask(params: {
   userText: string;
   logDetails: string;
   finalSummary: string;
+  releaseSourceTaskId?: string;
 }) {
   const { finalOutput, reviewSummary } = await runCodeReviewLoop({
     dept: params.dept,
@@ -499,21 +503,26 @@ async function finalizeTask(params: {
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-|-$/g, "")
           .slice(0, 32) || `app-${params.taskId}`;
+        const source = pickDeploySource({
+          releaseSourceTaskId: params.releaseSourceTaskId,
+          requested: parsed.sourceTaskId,
+          devTaskIds: (await listDevTasksForRoot(params.taskId)).map((t) => t.task_id),
+        });
+        if (source.error) throw new Error(source.error);
         deploySpec = {
           appName: parsed.appName || fallbackName,
           env: parsed.env,
           mode: parsed.mode,
           port: parsed.port,
           ttlHours: parsed.ttlHours,
-          // The task graph is authoritative; a model-written sourceTaskId is only a fallback.
-          sourceTaskId: (await findDevTaskForRoot(params.taskId))?.task_id ?? parsed.sourceTaskId,
+          sourceTaskId: source.taskId,
         };
         slackText =
           slackText.replace(deployMatch[0], "").trim() +
           `\n\n:rocket: *Proposed ${deploySpec.env.toUpperCase()} Deploy* (\`${deploySpec.mode ?? "greenfield"}\`): \`${deploySpec.appName}\``;
       }
     } catch (err) {
-      slackText += `\n\n:warning: *Malformed \`deploy-env\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
+      slackText += `\n\n:warning: *\`deploy-env\` block ignored*: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -687,13 +696,17 @@ function slugName(text: string, fallback: string, max = 40): string {
   );
 }
 
+/** Fix rounds are counted per Development ticket, so sibling tickets do not use up each other's. */
+const qaRoundsKey = (devTaskId: string) => `qa-defect-rounds:${devTaskId}`;
+
 async function routeQaDefect(args: {
   payload: LeadTaskPayload;
   currentTask: Awaited<ReturnType<typeof getTask>>;
   loopRes: CodingLoopResult;
   ticketProvider: ReturnType<typeof getTicketProvider>;
+  jobId: string;
 }) {
-  const { payload, currentTask, loopRes, ticketProvider } = args;
+  const { payload, currentTask, loopRes, ticketProvider, jobId } = args;
   await ticketProvider.updateStatus({
     department: payload.department,
     taskId: payload.taskId,
@@ -722,8 +735,7 @@ async function routeQaDefect(args: {
     return;
   }
 
-  const rootId = currentTask?.root_task_id ?? devTaskId;
-  const roundsKey = `qa-defect-rounds:${rootId}`;
+  const roundsKey = qaRoundsKey(devTaskId);
   const rounds = await redisConnection.incr(roundsKey);
   await redisConnection.expire(roundsKey, 7 * 24 * 3600);
 
@@ -752,7 +764,7 @@ async function routeQaDefect(args: {
         `Add or update automated tests so each defect is covered, then re-verify.`,
       requestedBy: "system:qa-defect",
     },
-    { jobId: `qa-defect-${devTaskId}-${rounds}` }
+    { jobId: followUpJobId("qa-defect", devTaskId, jobId) }
   );
 }
 
@@ -761,8 +773,9 @@ async function handleCodingTask(args: {
   dept: DepartmentConfig;
   systemPrompt: string;
   ticketProvider: ReturnType<typeof getTicketProvider>;
+  jobId: string;
 }) {
-  const { payload, dept, systemPrompt, ticketProvider } = args;
+  const { payload, dept, systemPrompt, ticketProvider, jobId } = args;
   const isQa = payload.department === "qa-testing";
   const department = payload.department as "development" | "qa-testing";
   const currentTask = await getTask(payload.taskId);
@@ -790,6 +803,8 @@ async function handleCodingTask(args: {
       sourceTaskId: isQa ? (currentTask?.source_task_id ?? null) : null,
       requestedSourceWorkspace: hintMatch?.[0] ?? null,
       maxTurns: isQa ? 16 : 24,
+      // With a target repo the build ships through that repo's own pipeline instead.
+      requireDeployable: !isQa && !ENV.targetRepoUrl,
       beforeTurn: budgetCheck,
       onUsage: (usage) =>
         trackUsage({
@@ -841,7 +856,7 @@ async function handleCodingTask(args: {
 
   // QA found a real defect: send it back to Development (bounded), do not retry QA.
   if (loopRes.defect) {
-    await routeQaDefect({ payload, currentTask, loopRes, ticketProvider });
+    await routeQaDefect({ payload, currentTask, loopRes, ticketProvider, jobId });
     return;
   }
 
@@ -882,7 +897,7 @@ async function handleCodingTask(args: {
           `${loopRes.summary.slice(0, 900)}\nThe workspace still contains your previous files: continue from them (list_files / read_file) and fix the problem.`,
         requestedBy: "system:coding-retry",
       },
-      { jobId: `coding-retry-${payload.taskId}-${attempts}` }
+      { jobId: followUpJobId("coding-retry", payload.taskId, jobId) }
     );
     return;
   }
@@ -917,8 +932,8 @@ async function handleCodingTask(args: {
     currentTask?.root_channel_id &&
     currentTask.root_task_id !== payload.taskId
   ) {
-    await redisConnection.del(`qa-defect-rounds:${currentTask.root_task_id}`);
     const devTaskId = currentTask.source_task_id ?? currentTask.parent_task_id ?? "";
+    await redisConnection.del(qaRoundsKey(devTaskId));
     const devTask = devTaskId ? await getTask(devTaskId) : null;
     const dynamicAppName = slugName(
       devTask?.summary ?? currentTask.summary ?? `app-${currentTask.root_task_id}`,
@@ -939,8 +954,9 @@ async function handleCodingTask(args: {
         channelId: currentTask.root_channel_id,
         userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
         requestedBy: "system:qa-passed",
+        releaseSourceTaskId: devTaskId || undefined,
       },
-      { jobId: `qa-passed-${payload.taskId}-loop` }
+      { jobId: followUpJobId("qa-passed", payload.taskId, jobId) }
     );
   }
 }
@@ -1001,8 +1017,9 @@ async function afterDevPassed(args: {
     }
   }
 
-  // Auto-dispatch QA. Dedupe per verified build (not per task) so a Dev fix round dispatches a
-  // fresh QA run, while a retried job for the same build does not.
+  // Auto-dispatch QA. Dedupe per verified build and fix round: a retried job for the same build does
+  // not dispatch twice, but every fix round gets a fresh QA run even when Development found nothing
+  // to change (QA may have been wrong). MAX_QA_DEFECT_ROUNDS bounds the back and forth.
   const qaChannelId = await resolveSlackChannelId(slack, "#agent-qa-testing");
   if (!qaChannelId) {
     await postThread(
@@ -1013,8 +1030,16 @@ async function afterDevPassed(args: {
     return;
   }
   const buildId = (loopRes.verification?.treeHash ?? `${Date.now()}`).slice(0, 12);
-  const dedupeKey = `auto-qa:${payload.taskId}:${buildId}`;
-  if (!(await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX"))) return;
+  const round = (await redisConnection.get(qaRoundsKey(payload.taskId))) ?? "0";
+  const dedupeKey = `auto-qa:${payload.taskId}:${buildId}:${round}`;
+  if (!(await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX"))) {
+    await postThread(
+      payload.channelId,
+      payload.taskId,
+      `:information_source: Build \`${buildId}\` was already sent to *qa-testing* and has not changed, so it was not sent again. To re-test it, reply in its QA thread.`
+    );
+    return;
+  }
 
   try {
     const requirements = payload.userText.split(RETRY_MARKER)[0].slice(0, 3000);
@@ -1050,7 +1075,7 @@ async function afterDevPassed(args: {
         userText: qaPrompt,
         requestedBy: "handoff:development",
       },
-      { jobId: `auto-qa-${payload.taskId}-${buildId}` }
+      { jobId: `auto-qa-${qaTaskId}` }
     );
     await postThread(
       payload.channelId,
@@ -1063,7 +1088,7 @@ async function afterDevPassed(args: {
   }
 }
 
-async function handleLeadTask(payload: LeadTaskPayload) {
+async function handleLeadTask(payload: LeadTaskPayload, jobId: string) {
   const dept = departments.get(payload.department);
   if (!dept) throw new Error(`Unknown department: ${payload.department}`);
 
@@ -1094,7 +1119,7 @@ async function handleLeadTask(payload: LeadTaskPayload) {
 
   // Development & QA run as tool loops with runtime-verified evidence (see handleCodingTask)
   if (payload.department === "development" || payload.department === "qa-testing") {
-    await handleCodingTask({ payload, dept, systemPrompt, ticketProvider });
+    await handleCodingTask({ payload, dept, systemPrompt, ticketProvider, jobId });
     return;
   }
 
@@ -1133,6 +1158,7 @@ async function handleLeadTask(payload: LeadTaskPayload) {
       userText: payload.userText,
       logDetails: directAnswer,
       finalSummary: directAnswer,
+      releaseSourceTaskId: payload.releaseSourceTaskId,
     });
     return;
   }
@@ -1165,6 +1191,7 @@ async function handleLeadTask(payload: LeadTaskPayload) {
       department: payload.department,
       channelId: payload.channelId,
       userText: payload.userText,
+      releaseSourceTaskId: payload.releaseSourceTaskId,
     } satisfies SynthesizePayload,
     children: subtasks.map((st) => ({
       name: "worker-subtask",
@@ -1229,6 +1256,7 @@ async function handleSynthesizeTask(job: Job<SynthesizePayload>) {
     userText: payload.userText,
     logDetails: `${workerOutputs}\n\n## Final Synthesis\n${finalSummary}`,
     finalSummary,
+    releaseSourceTaskId: payload.releaseSourceTaskId,
   });
 }
 
@@ -1557,7 +1585,7 @@ const worker = new Worker<AnyJobPayload>(
   async (job) => {
     switch (job.data.kind) {
       case "lead-task":
-        return handleLeadTask(job.data);
+        return handleLeadTask(job.data, job.id ?? `${job.timestamp}`);
       case "worker-subtask":
         return handleWorkerSubtask(job.data);
       case "synthesize-task":
@@ -1595,7 +1623,7 @@ worker.on("failed", async (job, err) => {
         await postThread(
           job.data.channelId,
           job.data.taskId,
-          `:x: Task failed after ${job.attemptsMade} attempt(s): ${err.message.slice(0, 300)}`
+          `:x: Task failed after ${job.attemptsMade} attempt(s): ${redactSecrets(err.message).slice(0, 300)}`
         ).catch(() => {});
       }
     }

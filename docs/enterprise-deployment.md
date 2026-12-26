@@ -46,7 +46,7 @@ flowchart LR
      - **GitHub**: Create a Fine-Grained Personal Access Token (Permissions: `Contents: Read & Write`, `Pull requests: Read & Write`) and set `GIT_TOKEN=github_pat_...`.
      - **GitLab**: Create a Project/Group Access Token (`api`, `write_repository` scopes) and set `GIT_TOKEN=glpat-...`.
      - **Bitbucket**: Create a Repository/Workspace Access Token (`repository:write`, `pullrequest:write`) and set `GIT_TOKEN=...`.
-     - `deploy.ts` passes `GIT_TOKEN` via `http.extraHeader` at runtime (never saved into `.git/config`) and uses the provider's REST API to open PRs/MRs automatically.
+     - `deploy.ts` passes `GIT_TOKEN` to git through environment variables at runtime (needs git 2.31+; never saved into `.git/config`, never on the command line) and uses the provider's REST API to open PRs/MRs automatically.
    - **Option B — SSH Deploy Key (Works for any Git host including self-hosted)**:
      - Generate a deploy key on the worker host: `ssh-keygen -t ed25519 -C "agent-org-deploy" -f ~/.ssh/id_ed25519_agent`
      - Add `~/.ssh/id_ed25519_agent.pub` to your repo's **Deploy Keys** (with write access).
