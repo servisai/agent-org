@@ -29,6 +29,8 @@ export interface LeadTaskPayload {
   channelId: string;
   userText: string;
   requestedBy: string;
+  /** Release gate only: the Development task whose build QA passed. */
+  releaseSourceTaskId?: string;
 }
 
 export interface WorkerSubtaskPayload {
