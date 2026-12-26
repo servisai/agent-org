@@ -792,7 +792,6 @@ async function handleCodingTask(args: {
       userPrompt: payload.userText,
       sourceTaskId: isQa ? (currentTask?.source_task_id ?? null) : null,
       requestedSourceWorkspace: hintMatch?.[0] ?? null,
-      maxTurns: isQa ? 16 : 24,
       // With a target repo the build ships through that repo's own pipeline instead.
       requireDeployable: !isQa && !ENV.targetRepoUrl,
       beforeTurn: budgetCheck,
@@ -841,6 +840,7 @@ async function handleCodingTask(args: {
     details:
       `${loopRes.summary}\n\n` +
       (loopRes.notes.length ? `Notes:\n${loopRes.notes.map((n) => `- ${n}`).join("\n")}\n\n` : "") +
+      (loopRes.trace.length ? `## Turns\n${loopRes.trace.join("\n")}\n\n` : "") +
       `## Last Sandbox Output (exit ${loopRes.lastExitCode})\nstdout:\n${loopRes.lastStdout}\nstderr:\n${loopRes.lastStderr}`,
   });
 

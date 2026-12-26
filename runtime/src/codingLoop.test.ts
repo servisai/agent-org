@@ -623,3 +623,89 @@ test("Dev: requireDeployable refuses a build UAT could not start", async () => {
   assert.match(String(seen.responses[2].error), /package\.json with a `start` script/);
   assert.equal(res.passed, true);
 });
+
+// ------------------------------------------------------------------------------------------------
+// Turn limit
+// ------------------------------------------------------------------------------------------------
+
+test("QA: a passing run on the last turn still leaves room to call finish", async () => {
+  const seen = newSeen();
+  const dev = id("dev");
+  makeVerifiedBuild(dev);
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), dev),
+    maxTurns: 3,
+    generate: scripted(
+      [
+        [call("read_file", { path: "app/server.js" })],
+        [call("write_file", { path: "tests/a.test.js", content: "// SECRET-CONTENT" })],
+        [call("run_sandbox", { command: 'node --test "tests/a.test.js"' })],
+        [call("finish", { verdict: "pass", summary: "ok" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(24) })),
+  });
+  assert.equal(res.passed, true);
+  assert.equal(res.turns, 4);
+  const last = seen.responses[seen.responses.length - 1];
+  assert.equal(last.turnsLeft, 3);
+  assert.match(String(last.turnsLeftNote), /call finish now/);
+  assert.deepEqual(res.trace, [
+    "1. read_file app/server.js",
+    "2. write_file tests/a.test.js",
+    '3. run_sandbox node --test "tests/a.test.js" -> exit 0, 24 tests',
+    "4. finish pass",
+  ]);
+});
+
+test("QA: a failing run on the last turn can still be reported as a defect", async () => {
+  const seen = newSeen();
+  const dev = id("dev");
+  makeVerifiedBuild(dev);
+  let runs = 0;
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), dev),
+    maxTurns: 2,
+    generate: scripted(
+      [
+        [call("write_file", { path: "tests/a.test.js", content: "//" })],
+        [call("run_sandbox", { command: 'node --test "tests/a.test.js"' })],
+        [call("finish", { verdict: "fail", summary: "bad", defects: "1. broken" })],
+      ],
+      seen
+    ),
+    // the first run is the runtime's own replay of Dev's verification
+    runSandbox: fakeSandbox(seen, () => (runs++ === 0 ? { exitCode: 0, out: TAP(3) } : { exitCode: 1, out: "# tests 2\n# pass 1\n# fail 1\n" })),
+  });
+  assert.equal(res.defect, true);
+  assert.equal(res.failureKind, "defects_found");
+});
+
+test("grace turns are bounded and never pass a build by themselves", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    maxTurns: 2,
+    generate: scripted([[call("run_sandbox", { command: "node --test" })]], seen), // never calls finish
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(2) })),
+  });
+  assert.equal(res.passed, false);
+  assert.equal(res.failureKind, "max_turns");
+  assert.equal(res.turns, 5);
+});
+
+test("no grace turns without a qualifying run; the model is warned before the limit", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    maxTurns: 7,
+    generate: scripted([[call("list_files"), call("list_files")]], seen),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: "" })),
+  });
+  assert.equal(res.failureKind, "max_turns");
+  assert.equal(res.turns, 7);
+  // turn 1 has 6 left (no warning); turn 2 has 5 left, noted once, on the last result only
+  assert.deepEqual(seen.responses.slice(0, 4).map((r) => r.turnsLeft), [undefined, undefined, undefined, 5]);
+  assert.match(String(seen.responses[3].turnsLeftNote), /run your tests now/);
+});

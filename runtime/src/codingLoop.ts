@@ -164,6 +164,7 @@ You work in a private workspace through tools. Never paste source code into chat
 3. Verify with run_sandbox using a recognised test runner, e.g. \`node --test\` or \`npm test\` (do not pass a directory to \`node --test\`; Node 22 rejects it). Commands that run no tests (echo, true, ls) never count.
 4. Call finish only after the latest run exited 0 with tests executed and no file changed since. The runtime records that exact run, and QA replays it on a clean copy of this tree.
 5. The build must be deployable. The runtime starts it with \`npm start\` in a container and sets the PORT environment variable. So the workspace root needs a package.json with a \`start\` script, even without dependencies (or a Dockerfile for other stacks), and the app must listen on \`process.env.PORT\` on all interfaces, not only localhost. Do not write docker-compose.yml: the runtime generates it and picks the port.
+Your turns are limited: when you need several files, request them all in one turn with parallel read_file calls.
 You cannot create or edit .factory/, node_modules/ or .git/.`;
 
 const QA_PROTOCOL = `## TOOL PROTOCOL (QA)
@@ -171,7 +172,8 @@ The build under test is mounted READ-ONLY at /workspace/app (also visible as 'ap
 The runtime has already replayed Dev's own verification on a clean copy; its result is above.
 1. Read the requirements/acceptance criteria and the code. Write independent acceptance tests under tests/ with write_file (you may ONLY write under tests/). Derive them from the requirements, not from the code's current behaviour.
 2. Run them with run_sandbox from the workspace root using a recognised test runner, e.g. \`node --test "tests/**/*.test.js"\` (name your files tests/<name>.test.js; do not pass a bare directory, Node 22 rejects it). Your tests can start the app from ../app (if the app writes files, copy it first: \`cp -r /workspace/app /tmp/app\`).
-3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.`;
+3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.
+Your turns are limited: read all the files you need in one turn with parallel read_file calls, and write your tests early.`;
 
 // --- Public types ----------------------------------------------------------------------------
 
@@ -229,6 +231,8 @@ export interface CodingLoopResult {
   verification?: VerificationRecord;
   baseline?: { exitCode: number; tests: number; command: string };
   notes: string[];
+  /** One line per model turn (tool calls and outcomes), for the logbook. */
+  trace: string[];
 }
 
 interface RunRecord {
@@ -245,6 +249,12 @@ interface RunRecord {
 }
 
 const MAX_EMPTY_RESPONSES = 3;
+/** Safety net against endless loops. Spend is bounded separately by the budget check on every turn. */
+const DEFAULT_MAX_TURNS = 40;
+/** Extra turns when the limit is reached but the tests have already run: only finish() is missing. */
+const GRACE_TURNS = 3;
+/** From this many turns left on, tool results tell the model to wrap up. */
+const LOW_TURNS = 5;
 const LOAD_FAILED_HINT =
   "The test runner could not load its target, so no test ran. Pass test files or a quoted glob, e.g. `node --test \"tests/**/*.test.js\"`, not a directory.";
 const MAX_WRITE_BYTES = 200_000;
@@ -292,6 +302,17 @@ function verificationProblems(run: RunRecord | null, dirty: boolean, minTests: n
   return problems;
 }
 
+/** Short, content-free description of a tool call for the trace (never file contents). */
+function describeCall(name: string, args: Record<string, unknown>, result: Record<string, unknown>): string {
+  const target = args.path ?? args.command ?? args.verdict ?? args.subdir ?? "";
+  const outcome = result.error
+    ? ` -> error: ${String(result.error).slice(0, 160)}`
+    : "exitCode" in result
+      ? ` -> exit ${result.exitCode}${"testsExecuted" in result ? `, ${result.testsExecuted} tests` : ""}`
+      : "";
+  return `${name}${target ? ` ${String(target).slice(0, 160)}` : ""}${outcome}`.replace(/\s+/g, " ");
+}
+
 function emptyResult(over: Partial<CodingLoopResult>): CodingLoopResult {
   return {
     passed: false,
@@ -304,6 +325,7 @@ function emptyResult(over: Partial<CodingLoopResult>): CodingLoopResult {
     totalOutputTokens: 0,
     turns: 0,
     notes: [],
+    trace: [],
     ...over,
   };
 }
@@ -316,8 +338,9 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   const runSandbox = params.runSandbox ?? runInDockerSandbox;
   const minTests = params.minTests ?? Math.max(1, Number(process.env.LOOP_MIN_TESTS ?? 1));
   const allowInstall = !isQa && (params.allowInstall ?? process.env.LOOP_ALLOW_INSTALL !== "false");
-  const maxTurns = params.maxTurns ?? (isQa ? 16 : 24);
+  const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
   const notes: string[] = [];
+  const trace: string[] = [];
 
   const workspaceDir = workspaceDirFor(params.department, params.taskId);
   fs.mkdirSync(workspaceDir, { recursive: true });
@@ -426,6 +449,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       baseline,
       verification: devVerification ?? undefined,
       notes,
+      trace,
       ...over,
     });
 
@@ -626,7 +650,15 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     };
   }
 
-  for (let turn = 1; turn <= maxTurns; turn++) {
+  /** The latest run already supports a verdict, so the only step left is calling finish(). */
+  const readyToFinish = (): boolean => {
+    if (verificationProblems(lastRun, dirty, minTests).length === 0) return true;
+    // QA may also finish on a failing run: that is the evidence for a 'fail' verdict.
+    return isQa && !dirty && !!lastRun && lastRun.isRunner && !lastRun.loadFailed && lastRun.tests > 0;
+  };
+
+  let turnLimit = maxTurns;
+  for (let turn = 1; turn <= turnLimit; turn++) {
     turns = turn;
     await params.beforeTurn?.(turn);
 
@@ -641,6 +673,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       // history with a 400, so record a placeholder and ask again.
       emptyResponses++;
       const reason = resp.finishReason ?? "no reason given";
+      trace.push(`${turn}. (empty reply: ${reason})`);
       if (emptyResponses > MAX_EMPTY_RESPONSES) {
         return finishResult({
           failureKind: "empty_response",
@@ -666,6 +699,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     const calls = resp.parts.filter((p) => "functionCall" in p);
 
     if (calls.length === 0) {
+      trace.push(`${turn}. (text only, no tool call)`);
       nudges++;
       if (nudges > 2) {
         const text = resp.parts
@@ -688,19 +722,39 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       continue;
     }
 
-    const responses: Part[] = [];
+    const results: Array<{ name: string; response: Record<string, unknown> }> = [];
+    const steps: string[] = [];
     for (const part of calls) {
       const fc = part.functionCall as { name: string; args?: Record<string, unknown> };
       const outcome = await execTool(fc.name, fc.args ?? {});
-      if (outcome.done) return outcome.done;
-      responses.push({ functionResponse: { name: fc.name, response: outcome.result } });
+      steps.push(describeCall(fc.name, fc.args ?? {}, outcome.result));
+      if (outcome.done) {
+        trace.push(`${turn}. ${steps.join("; ")}`);
+        return outcome.done;
+      }
+      results.push({ name: fc.name, response: outcome.result });
     }
-    contents.push({ role: "user", parts: responses });
+    trace.push(`${turn}. ${steps.join("; ")}`);
+
+    if (turn === maxTurns && readyToFinish()) turnLimit = maxTurns + GRACE_TURNS;
+    const turnsLeft = turnLimit - turn;
+    if (turnsLeft > 0 && turnsLeft <= LOW_TURNS) {
+      // Inside the last tool result: Gemini expects only function responses in this message.
+      const last = results[results.length - 1];
+      last.response = {
+        ...last.response,
+        turnsLeft,
+        turnsLeftNote: readyToFinish()
+          ? "Your latest test run is recorded. If it covers the task, call finish now with your honest conclusion."
+          : "Few turns left: run your tests now, then call finish.",
+      };
+    }
+    contents.push({ role: "user", parts: results.map((functionResponse) => ({ functionResponse })) });
   }
 
   return finishResult({
     failureKind: "max_turns",
-    summary: `Reached the turn limit (${maxTurns}) without a verified result. Last run: ${
+    summary: `Reached the turn limit (${turnLimit}) without a verified result. Last run: ${
       lastRun ? `\`${(lastRun as RunRecord).command}\` exit ${(lastRun as RunRecord).exitCode}, ${(lastRun as RunRecord).tests} tests` : "none"
     }.`,
   });
