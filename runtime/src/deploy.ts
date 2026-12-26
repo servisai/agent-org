@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { ENV, getHostLanIp, GitProviderName, ROOT_DIR } from "./config.js";
+import { RESERVED_DIR, resolveSourceWorkspace } from "./workspaces.js";
 import { upsertEnvironment } from "./db.js";
 
 const execFileAsync = promisify(execFile);
@@ -101,7 +102,11 @@ async function deployGreenfield(params: {
 
   // Copy from dev sandbox workspace if present, then overlay any provided files
   if (fs.existsSync(sourceDir)) {
-    fs.cpSync(sourceDir, deployDir, { recursive: true });
+    // Never ship runtime bookkeeping (.factory/verify.json) or git metadata
+    fs.cpSync(sourceDir, deployDir, {
+      recursive: true,
+      filter: (src) => !src.split(path.sep).some((seg) => seg === RESERVED_DIR || seg === ".git"),
+    });
   }
   if (params.files) {
     stageFiles(deployDir, params.files);
@@ -347,7 +352,9 @@ async function deployBrownfield(params: {
     if (fs.existsSync(devWorkspace)) {
       fs.cpSync(devWorkspace, repoDir, {
         recursive: true,
-        filter: (src) => !src.includes(`${path.sep}node_modules`) && !src.includes(`${path.sep}.git`),
+        filter: (src) =>
+          !src.includes(`${path.sep}node_modules`) &&
+          !src.split(path.sep).some((seg) => seg === ".git" || seg === RESERVED_DIR),
       });
     }
 
@@ -463,6 +470,11 @@ export async function runDeploy(params: {
   const ttlHours = params.spec.ttlHours ?? 72;
 
   const sourceTask = params.spec.sourceTaskId ?? params.taskId;
+
+  // Deploying "nothing" must be an error, not an empty app. Overlay-only deploys (explicit files) are allowed.
+  if (!params.spec.files || Object.keys(params.spec.files).length === 0) {
+    resolveSourceWorkspace({ sourceTaskId: sourceTask });
+  }
 
   if (mode === "brownfield") {
     return deployBrownfield({

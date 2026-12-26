@@ -1,7 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { ROOT_DIR } from "./config.js";
+import {
+  copyWorkspace,
+  resolveInside,
+  resolveSourceWorkspace,
+  safeId,
+  workspaceDirFor,
+} from "./workspaces.js";
 
 const ALLOWED_IMAGES = new Set([
   "node:22-alpine",
@@ -12,66 +18,129 @@ const ALLOWED_IMAGES = new Set([
 
 export interface SandboxSpec {
   image?: string;
-  sourceWorkspace?: string; // e.g. "development/1798040760.537879" -> copied to /workspace/app
-  allowNetwork?: boolean;   // defaults to false (--network=none); set true when installs/downloads are needed
+  /** "<department>/<taskId>" copied to /workspace/app. Throws if it does not exist. */
+  sourceWorkspace?: string;
+  allowNetwork?: boolean; // defaults to false (--network=none); set true when installs/downloads are needed
   files?: Record<string, string>;
   command: string;
+  /** Working directory relative to /workspace (e.g. "app"). Defaults to /workspace. */
+  workdir?: string;
+  /** Mount <workspace>/app read-only so the code under test cannot be modified (QA). */
+  readOnlyApp?: boolean;
 }
 
 export interface SandboxResult {
   workspaceDir: string;
   image: string;
   exitCode: number;
+  /** Display-sized (head + tail) output. */
   stdout: string;
   stderr: string;
+  /** stdout + stderr, up to 256 KB, used for parsing test summaries. */
+  fullOutput: string;
 }
 
-export function runInDockerSandbox(params: {
+/** Keeps the head and the tail of a stream so end-of-run summaries are never cut off. */
+export class OutputCollector {
+  private head = "";
+  private tail = "";
+  private total = 0;
+  private full = "";
+  constructor(
+    private readonly headMax = 2500,
+    private readonly tailMax = 3500,
+    private readonly fullMax = 256 * 1024
+  ) {}
+
+  push(chunk: string): void {
+    this.total += chunk.length;
+    if (this.full.length < this.fullMax) this.full += chunk.slice(0, this.fullMax - this.full.length);
+    if (this.head.length < this.headMax) {
+      const take = chunk.slice(0, this.headMax - this.head.length);
+      this.head += take;
+      chunk = chunk.slice(take.length);
+    }
+    if (chunk) this.tail = (this.tail + chunk).slice(-this.tailMax);
+  }
+
+  render(): string {
+    if (this.total <= this.headMax + this.tailMax) return this.head + this.tail;
+    const omitted = this.total - this.head.length - this.tail.length;
+    return `${this.head}\n…[${omitted} chars omitted]…\n${this.tail}`;
+  }
+
+  get raw(): string {
+    return this.full;
+  }
+}
+
+export function buildDockerArgs(p: {
+  containerName: string;
+  networkMode: "none" | "bridge";
+  workspaceDir: string;
+  image: string;
+  command: string;
+  workdir?: string;
+  readOnlyApp?: boolean;
+}): string[] {
+  const workdir = p.workdir ? p.workdir.replace(/^\/+|\/+$/g, "") : "";
+  if (workdir && (!/^[a-zA-Z0-9._/-]+$/.test(workdir) || workdir.split("/").includes(".."))) {
+    throw new Error(`Invalid sandbox workdir: ${p.workdir}`);
+  }
+  const mounts = ["-v", `${p.workspaceDir}:/workspace`];
+  if (p.readOnlyApp) mounts.push("-v", `${path.join(p.workspaceDir, "app")}:/workspace/app:ro`);
+  return [
+    "run",
+    "--rm",
+    "--name",
+    p.containerName,
+    `--network=${p.networkMode}`,
+    "--security-opt=no-new-privileges",
+    "--cap-drop=ALL",
+    "--cap-add=CHOWN",
+    "--cap-add=DAC_OVERRIDE",
+    "--cap-add=FOWNER",
+    "--cap-add=SETUID",
+    "--cap-add=SETGID",
+    "--pids-limit=128",
+    "--memory=512m",
+    "--cpus=1",
+    ...mounts,
+    "-w",
+    workdir ? `/workspace/${workdir}` : "/workspace",
+    p.image,
+    "sh",
+    "-c",
+    p.command,
+  ];
+}
+
+export async function runInDockerSandbox(params: {
   department: string;
   taskId: string;
   spec: SandboxSpec;
   timeoutMs?: number;
 }): Promise<SandboxResult> {
-  const safeTaskId = params.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const workspaceDir = path.resolve(
-    ROOT_DIR,
-    "workspaces",
-    params.department,
-    safeTaskId
-  );
+  const safeTaskId = safeId(params.taskId);
+  const workspaceDir = workspaceDirFor(params.department, params.taskId);
   fs.mkdirSync(workspaceDir, { recursive: true });
 
-  // Optionally copy upstream department workspace (e.g. Dev's build) into /workspace/app
+  // Stage the upstream workspace into /workspace/app. A missing or empty source is a hard
+  // error (WorkspaceNotFoundError, non-retryable) instead of silently testing nothing.
   if (params.spec.sourceWorkspace) {
-    const workspacesRoot = path.resolve(ROOT_DIR, "workspaces");
-    const srcDir = path.resolve(workspacesRoot, params.spec.sourceWorkspace);
-    if (!srcDir.startsWith(workspacesRoot + path.sep)) {
-      throw new Error(`Invalid sourceWorkspace path: ${params.spec.sourceWorkspace}`);
-    }
-    if (fs.existsSync(srcDir)) {
-      const appDest = path.join(workspaceDir, "app");
-      fs.cpSync(srcDir, appDest, {
-        recursive: true,
-        filter: (src) =>
-          !src.includes(`${path.sep}node_modules`) && !src.includes(`${path.sep}.git`),
-      });
-    }
+    const src = resolveSourceWorkspace({ requested: params.spec.sourceWorkspace });
+    copyWorkspace(src.dir, path.join(workspaceDir, "app"), { includeNodeModules: true });
   }
 
-  // Stage files inside isolated workspace (prevent path traversal)
+  // Stage files inside the isolated workspace (no traversal, no symlinks)
   for (const [relPath, content] of Object.entries(params.spec.files ?? {})) {
-    const target = path.resolve(workspaceDir, relPath);
-    if (!target.startsWith(workspaceDir + path.sep)) {
-      throw new Error(`Invalid sandbox file path: ${relPath}`);
-    }
+    const target = resolveInside(workspaceDir, relPath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, content, "utf-8");
   }
 
   const requestedImage = params.spec.image ?? "node:22-alpine";
-  const image = ALLOWED_IMAGES.has(requestedImage)
-    ? requestedImage
-    : "node:22-alpine";
+  const image = ALLOWED_IMAGES.has(requestedImage) ? requestedImage : "node:22-alpine";
 
   const timeoutMs = params.timeoutMs ?? 60_000;
   const containerName = `agentorg-${params.department}-${safeTaskId}-${Date.now()}`.replace(
@@ -81,53 +150,41 @@ export function runInDockerSandbox(params: {
 
   // Require explicit allowNetwork: true in the spec (never trust command-string regex)
   const networkMode = params.spec.allowNetwork === true ? "bridge" : "none";
+  const readOnlyApp =
+    params.spec.readOnlyApp === true && fs.existsSync(path.join(workspaceDir, "app"));
+
+  const args = buildDockerArgs({
+    containerName,
+    networkMode,
+    workspaceDir,
+    image,
+    command: params.spec.command,
+    workdir: params.spec.workdir,
+    readOnlyApp,
+  });
 
   return new Promise((resolve) => {
-    const child = spawn(
-      "docker",
-      [
-        "run",
-        "--rm",
-        "--name",
-        containerName,
-        `--network=${networkMode}`,
-        "--security-opt=no-new-privileges",
-        "--cap-drop=ALL",
-        "--cap-add=CHOWN",
-        "--cap-add=DAC_OVERRIDE",
-        "--cap-add=FOWNER",
-        "--cap-add=SETUID",
-        "--cap-add=SETGID",
-        "--pids-limit=128",
-        "--memory=512m",
-        "--cpus=1",
-        "-v",
-        `${workspaceDir}:/workspace`,
-        "-w",
-        "/workspace",
-        image,
-        "sh",
-        "-c",
-        params.spec.command,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] }
-    );
+    const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
 
-    let stdout = "";
-    let stderr = "";
-    const cap = 6000;
+    const out = new OutputCollector();
+    const err = new OutputCollector();
+    const combined = new OutputCollector(0, 0, 256 * 1024);
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < cap) stdout += chunk.toString("utf-8").slice(0, cap - stdout.length);
+      const s = chunk.toString("utf-8");
+      out.push(s);
+      combined.push(s);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < cap) stderr += chunk.toString("utf-8").slice(0, cap - stderr.length);
+      const s = chunk.toString("utf-8");
+      err.push(s);
+      combined.push(s);
     });
 
     const timer = setTimeout(() => {
       execFile("docker", ["kill", containerName], () => {});
       child.kill("SIGKILL");
-      stderr += `\n[Sandbox timed out after ${timeoutMs}ms and container ${containerName} was killed]`;
+      err.push(`\n[Sandbox timed out after ${timeoutMs}ms and container ${containerName} was killed]`);
     }, timeoutMs);
 
     child.on("close", (code) => {
@@ -136,19 +193,21 @@ export function runInDockerSandbox(params: {
         workspaceDir,
         image,
         exitCode: code ?? 1,
-        stdout,
-        stderr,
+        stdout: out.render(),
+        stderr: err.render(),
+        fullOutput: combined.raw,
       });
     });
 
-    child.on("error", (err) => {
+    child.on("error", (e) => {
       clearTimeout(timer);
       resolve({
         workspaceDir,
         image,
         exitCode: 1,
-        stdout,
-        stderr: `${stderr}\n${err.message}`.trim(),
+        stdout: out.render(),
+        stderr: `${err.render()}\n${e.message}`.trim(),
+        fullOutput: combined.raw,
       });
     });
   });

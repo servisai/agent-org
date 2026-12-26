@@ -23,6 +23,17 @@ export async function getTask(taskId: string): Promise<TaskRecord | null> {
   return res.rows[0] ?? null;
 }
 
+/** The most recent Development task spawned under a root (PM) task, from the task graph. */
+export async function findDevTaskForRoot(rootTaskId: string): Promise<TaskRecord | null> {
+  const res = await db.query<TaskRecord>(
+    `SELECT * FROM tasks
+     WHERE department = 'development' AND (root_task_id = $1 OR parent_task_id = $1)
+     ORDER BY updated_at DESC LIMIT 1`,
+    [rootTaskId]
+  );
+  return res.rows[0] ?? null;
+}
+
 export async function incrementTaskAttempt(taskId: string): Promise<number> {
   const res = await db.query<{ attempt_count: number }>(
     `UPDATE tasks SET attempt_count = attempt_count + 1, updated_at = NOW() WHERE task_id = $1 RETURNING attempt_count`,

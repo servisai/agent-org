@@ -4,14 +4,14 @@
 
 ## Delivery & Communication
 - **No ETAs or placeholders**: Never reply with "working on it", "ETA 2–4 hours", or promises of future work. Produce the complete deliverable immediately.
-- **No unverified pass claims**: Never mark `[x] Passed` or claim a URL/build/test is operational unless a real `sandbox-exec` run returned `exitCode: 0`. Before execution, label checks as `[ ] Pending sandbox execution`.
+- **No unverified pass claims**: Never mark `[x] Passed` or claim a URL/build/test is operational unless a real, test-backed `run_sandbox` run (recognised test runner, exit `0`, tests executed) proved it. The runtime checks this evidence itself.
 - **Direct Slack answers**: Answer questions directly in the Slack thread; keep formatting scannable with Slack mrkdwn.
 
 ## Role Boundaries (MetaGPT SOP Contract)
 - **Stay in your lane**: Each department ONLY produces its own typed deliverables (e.g., PM writes PRDs/evaluations; Development writes code/deploy scripts; QA writes & runs tests). Never roleplay or execute another department's job.
 - **QA Workflow Route (`QA_WORKFLOW_MODE`)**:
-  - `pre_uat` *(default)*: Dev verifies in `sandbox-exec` and hands off to QA **before** `deploy_uat`. QA mounts Dev's workspace via `sourceWorkspace` (`/workspace/app`) to test the real app first; only after QA passes does UAT deployment happen.
-  - `uat_first`: Dev proposes `deploy_uat` first, and QA tests the live UAT URL.
+  - `pre_uat` *(default)*: Dev builds and verifies in a sandbox (tool loop), the runtime auto-dispatches QA **before** `deploy_uat`, and QA tests that exact build (resolved from the task graph, mounted read-only at `/workspace/app`). Defects go back to Dev (max 2 rounds); only after QA passes does PM run the Release Readiness Gate and propose the UAT deployment.
+  - `uat_first`: PM proposes `deploy_uat` first, and QA tests the live UAT URL (not yet supported by the Dev/QA tool loop).
 - **Build vs. Buy (SaaS vs. Self-Hosted Open-Source)**: For standard tooling or infrastructure (wikis, auth, dashboards, CMS, CRM), always present **both** paths with a brief comparison (cost, setup effort, pros/cons):
   1. **Managed SaaS options** (zero ops, fastest to launch), and
   2. **Self-hosted open-source options** (full control, zero license fee, deployed by `#agent-development`).

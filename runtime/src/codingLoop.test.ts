@@ -1,0 +1,544 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { CodingLoopParams, Content, GenerateFn, runCodingLoop, toolsFor, validateWritePath } from "./codingLoop.js";
+import { SandboxResult, SandboxSpec } from "./sandbox.js";
+import {
+  BuildIntegrityError,
+  hashTree,
+  readVerification,
+  WorkspaceNotFoundError,
+  workspaceDirFor,
+  writeVerification,
+} from "./workspaces.js";
+
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "agentorg-loop-"));
+process.env.WORKSPACES_DIR = TMP;
+
+let seq = 0;
+const id = (p: string) => `${p}-${++seq}`;
+const put = (dir: string, rel: string, content: string) => {
+  const f = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, content);
+};
+
+type Part = Record<string, unknown>;
+const call = (name: string, args: Record<string, unknown> = {}): Part => ({ functionCall: { name, args } });
+const say = (text: string): Part => ({ text });
+
+const TAP = (n: number) => `TAP version 13\n${Array.from({ length: n }, (_, i) => `ok ${i + 1} - t${i + 1}`).join("\n")}\n1..${n}\n# tests ${n}\n# pass ${n}\n# fail 0\n`;
+
+interface Seen {
+  specs: Array<{ department: string; taskId: string; spec: SandboxSpec }>;
+  responses: Array<Record<string, unknown>>;
+  tools: string[][];
+}
+
+/** A scripted model: each entry is the parts for one turn. Records every tool response it received. */
+function scripted(turns: Part[][], seen: Seen): GenerateFn {
+  let i = 0;
+  return async ({ contents, tools }: { contents: Content[]; tools: { name?: string }[] }) => {
+    seen.tools.push(tools.map((t) => String(t.name)));
+    const last = contents[contents.length - 1];
+    for (const p of last.parts) if ("functionResponse" in p) seen.responses.push((p.functionResponse as { response: Record<string, unknown> }).response);
+    const parts = turns[Math.min(i++, turns.length - 1)];
+    return { parts, usage: { promptTokenCount: 10, candidatesTokenCount: 5 } };
+  };
+}
+
+function fakeSandbox(seen: Seen, handler: (p: { spec: SandboxSpec; workspaceDir: string }) => { exitCode: number; out: string }) {
+  return async (p: { department: string; taskId: string; spec: SandboxSpec }): Promise<SandboxResult> => {
+    seen.specs.push({ department: p.department, taskId: p.taskId, spec: p.spec });
+    const workspaceDir = workspaceDirFor(p.department, p.taskId);
+    const r = handler({ spec: p.spec, workspaceDir });
+    return { workspaceDir, image: p.spec.image ?? "node:22-alpine", exitCode: r.exitCode, stdout: r.out, stderr: "", fullOutput: r.out };
+  };
+}
+
+const newSeen = (): Seen => ({ specs: [], responses: [], tools: [] });
+const lastError = (s: Seen) => String(s.responses[s.responses.length - 1]?.error ?? "");
+
+const baseDev = (taskId: string): Omit<CodingLoopParams, "generate" | "runSandbox"> => ({
+  department: "development",
+  taskId,
+  model: "fake",
+  systemPrompt: "SYS",
+  userPrompt: "Build a thing",
+  maxTurns: 12,
+});
+
+/** A Dev workspace that has passed verification, exactly as the runtime would leave it. */
+function makeVerifiedBuild(devTaskId: string, files: Record<string, string> = { "server.js": "// app", "app.test.js": "// tests" }) {
+  const dir = workspaceDirFor("development", devTaskId);
+  for (const [k, v] of Object.entries(files)) put(dir, k, v);
+  writeVerification(dir, {
+    command: "node --test",
+    image: "node:22-alpine",
+    workdir: "",
+    testsExecuted: 3,
+    treeHash: hashTree(dir),
+    ranAt: new Date().toISOString(),
+    devTaskId,
+  });
+  return dir;
+}
+
+const baseQa = (taskId: string, sourceTaskId: string | null): Omit<CodingLoopParams, "generate" | "runSandbox"> => ({
+  department: "qa-testing",
+  taskId,
+  model: "fake",
+  systemPrompt: "SYS",
+  userPrompt: "Verify the kanban build",
+  sourceTaskId,
+  maxTurns: 12,
+});
+
+// ------------------------------------------------------------------------------------------------
+// Dev
+// ------------------------------------------------------------------------------------------------
+
+test("Dev: a run that executes no tests can never finish; a real test run can, and is recorded by the runtime", async () => {
+  const seen = newSeen();
+  const taskId = id("dev");
+  const res = await runCodingLoop({
+    ...baseDev(taskId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "server.js", content: "// server" })],
+        [call("write_file", { path: "app.test.js", content: "// test" })],
+        [call("run_sandbox", { command: "echo ok" })], // exit 0, zero tests
+        [call("finish", { summary: "done" })],
+        [call("run_sandbox", { command: "true && node --test" })], // recognised runner, but we make it run 0 tests first
+        [call("finish", { summary: "done" })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { summary: "Kanban built" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) =>
+      spec.command === "node --test" ? { exitCode: 0, out: TAP(3) } : { exitCode: 0, out: "ok\n" }
+    ),
+  });
+
+  assert.equal(res.passed, true);
+  assert.equal(res.turns, 8);
+  // the first finish() (after `echo ok`) was refused for the right reasons
+  const refusals = seen.responses.filter((r) => typeof r.error === "string").map((r) => String(r.error));
+  assert.match(refusals[0], /not a recognised test runner/);
+  assert.match(refusals[0], /executed 0 test/);
+  // the runtime wrote the record, with the real hash and test count
+  const rec = readVerification(workspaceDirFor("development", taskId));
+  assert.equal(rec?.command, "node --test");
+  assert.equal(rec?.testsExecuted, 3);
+  assert.equal(rec?.treeHash, hashTree(workspaceDirFor("development", taskId)));
+  assert.equal(res.verification?.treeHash, rec?.treeHash);
+  assert.match(res.summary, /3 tests/);
+});
+
+test("Dev: any write after the last run invalidates it", async () => {
+  const seen = newSeen();
+  const taskId = id("dev");
+  const res = await runCodingLoop({
+    ...baseDev(taskId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "a.js", content: "1" })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("write_file", { path: "a.js", content: "2" })], // dirties the verified run
+        [call("finish", { summary: "x" })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(2) })),
+  });
+  assert.equal(res.passed, true);
+  const refusal = seen.responses.find((r) => typeof r.error === "string");
+  assert.match(String(refusal?.error), /files changed since the last run/);
+});
+
+test("Dev: a failing run cannot finish", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    maxTurns: 3,
+    generate: scripted([[call("run_sandbox", { command: "node --test" })], [call("finish", { summary: "x" })], [call("finish", { summary: "x" })]], seen),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 1, out: "# tests 2\n# pass 1\n# fail 1\n" })),
+  });
+  assert.equal(res.passed, false);
+  assert.equal(res.failureKind, "max_turns");
+  assert.match(lastError(seen), /last run exited 1/);
+});
+
+test("Dev: prose answers are nudged twice, then fail as no_finish (no silent pass)", async () => {
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseDev(id("dev")),
+    generate: scripted([[say("Here is my plan, all done!")]], seen),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(res.passed, false);
+  assert.equal(res.failureKind, "no_finish");
+  assert.equal(res.turns, 3);
+  assert.match(res.summary, /Here is my plan/);
+});
+
+test("Dev: install_dependencies is a fixed command with network; run_sandbox never has network", async () => {
+  const seen = newSeen();
+  const taskId = id("dev");
+  await runCodingLoop({
+    ...baseDev(taskId),
+    maxTurns: 5,
+    generate: scripted(
+      [
+        [call("install_dependencies")], // refused: no package.json yet
+        [call("write_file", { path: "package.json", content: '{"name":"x"}' })],
+        [call("install_dependencies")],
+        [call("run_sandbox", { command: "npm test" })],
+        [call("finish", { summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) =>
+      spec.allowNetwork ? { exitCode: 0, out: "added 1 package" } : { exitCode: 0, out: TAP(1) }
+    ),
+  });
+  assert.match(String(seen.responses[0].error), /No package.json/);
+  const install = seen.specs.find((s) => s.spec.allowNetwork === true);
+  assert.ok(install);
+  assert.equal(install?.spec.command, "npm install --ignore-scripts --no-audit --no-fund");
+  const test = seen.specs.find((s) => s.spec.command === "npm test");
+  assert.equal(test?.spec.allowNetwork, false);
+});
+
+test("Dev: LOOP_ALLOW_INSTALL=false removes the install tool", () => {
+  assert.ok(toolsFor("development", true).some((t) => t.name === "install_dependencies"));
+  assert.ok(!toolsFor("development", false).some((t) => t.name === "install_dependencies"));
+  assert.ok(!toolsFor("qa-testing", true).some((t) => t.name === "install_dependencies"));
+});
+
+test("file tools: traversal, reserved dirs and symlinks to host files are refused", async () => {
+  const secretDir = fs.mkdtempSync(path.join(os.tmpdir(), "host-secret-"));
+  fs.writeFileSync(path.join(secretDir, "creds.txt"), "TOP SECRET");
+  const taskId = id("dev");
+  const dir = workspaceDirFor("development", taskId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(path.join(secretDir, "creds.txt"), path.join(dir, "link.txt")); // what a root process in the sandbox could create
+  fs.symlinkSync(secretDir, path.join(dir, "dirlink"));
+
+  const seen = newSeen();
+  await runCodingLoop({
+    ...baseDev(taskId),
+    maxTurns: 6,
+    generate: scripted(
+      [
+        [
+          call("read_file", { path: "link.txt" }),
+          call("read_file", { path: "dirlink/creds.txt" }),
+          call("read_file", { path: "../../etc/passwd" }),
+          call("read_file", { path: ".factory/verify.json" }),
+          call("write_file", { path: "../escape.txt", content: "x" }),
+          call("write_file", { path: ".factory/verify.json", content: "{}" }),
+          call("write_file", { path: "node_modules/evil/index.js", content: "x" }),
+          call("write_file", { path: "dirlink/pwned.txt", content: "x" }),
+          call("list_files", { subdir: "dirlink" }),
+        ],
+        [call("finish", { summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: "" })),
+  });
+  const errors = seen.responses.slice(0, 9).map((r) => String(r.error ?? ""));
+  assert.match(errors[0], /Symlinks are not allowed/);
+  assert.match(errors[1], /Symlinks are not allowed/);
+  assert.match(errors[2], /escapes the workspace/);
+  assert.match(errors[3], /reserved/);
+  assert.match(errors[4], /Invalid path/);
+  assert.match(errors[5], /not allowed/);
+  assert.match(errors[6], /not allowed/);
+  assert.match(errors[7], /Symlinks are not allowed/);
+  assert.match(errors[8], /Symlinks are not allowed/);
+  assert.ok(!JSON.stringify(seen.responses).includes("TOP SECRET"));
+  assert.ok(!fs.existsSync(path.join(secretDir, "pwned.txt")));
+});
+
+test("validateWritePath", () => {
+  assert.equal(validateWritePath("src/./a.js", false), "src/a.js");
+  assert.equal(validateWritePath("tests/a.test.js", true), "tests/a.test.js");
+  assert.throws(() => validateWritePath("server.js", true), /only write test files under tests/);
+  assert.throws(() => validateWritePath("app/server.js", true), /only write test files under tests/);
+  assert.throws(() => validateWritePath("tests/../server.js", true), /only write test files/);
+  assert.throws(() => validateWritePath("", false), /Invalid path/);
+  assert.throws(() => validateWritePath("/etc/x", false), /Invalid path/);
+});
+
+test("cost accounting and budget checks happen every turn, and a budget error aborts the loop", async () => {
+  const seen = newSeen();
+  const usage: number[] = [];
+  let turns = 0;
+  await assert.rejects(
+    runCodingLoop({
+      ...baseDev(id("dev")),
+      generate: scripted([[call("list_files")]], seen),
+      runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: "" })),
+      onUsage: async (u) => void usage.push((u.promptTokenCount ?? 0) + (u.candidatesTokenCount ?? 0)),
+      beforeTurn: async (t) => {
+        turns = t;
+        if (t === 3) throw new Error("Daily budget reached");
+      },
+    }),
+    /Daily budget reached/
+  );
+  assert.equal(turns, 3);
+  assert.deepEqual(usage, [15, 15]); // two completed turns were recorded before the abort
+});
+
+// ------------------------------------------------------------------------------------------------
+// QA: the Kanban "workspace missing" failure, and everything around it
+// ------------------------------------------------------------------------------------------------
+
+test("QA: a workspace the model invented ('development/8') is ignored; the task graph decides", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const qaId = id("qa");
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(qaId, devId),
+    requestedSourceWorkspace: "development/8", // what the model/text said
+    generate: scripted(
+      [
+        [call("list_files", { subdir: "app" })],
+        [call("write_file", { path: "tests/api.test.js", content: "// acceptance" })],
+        [call("run_sandbox", { command: "node --test tests/" })],
+        [call("finish", { verdict: "pass", summary: "all REQs verified" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) => (spec.command === "node --test tests/" ? { exitCode: 0, out: TAP(4) } : { exitCode: 0, out: TAP(3) })),
+  });
+  assert.equal(res.passed, true, res.summary);
+  assert.ok(res.notes.some((n) => /Ignored workspace "development\/8"/.test(n)));
+  assert.deepEqual((seen.responses[0].files as string[]).sort(), ["app/app.test.js", "app/server.js"]);
+  // QA's own run: read-only app, no network; baseline: replayed Dev's exact command offline
+  const own = seen.specs.find((s) => s.spec.command === "node --test tests/");
+  assert.equal(own?.spec.readOnlyApp, true);
+  assert.equal(own?.spec.allowNetwork, false);
+  const baseline = seen.specs[0];
+  assert.equal(baseline.spec.command, "node --test");
+  assert.equal(baseline.taskId, `${qaId}-baseline`);
+  assert.equal(res.baseline?.tests, 3);
+});
+
+test("QA: when Dev's workspace does not exist the task is blocked with an explicit, actionable error", async () => {
+  makeVerifiedBuild(id("dev")); // some other workspace exists
+  const seen = newSeen();
+  await assert.rejects(
+    runCodingLoop({
+      ...baseQa(id("qa"), "no-such-dev-task"),
+      generate: async () => assert.fail("the model must never be called when the build is missing"),
+      runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: "" })),
+    }),
+    (e: unknown) => e instanceof WorkspaceNotFoundError && /development\/no-such-dev-task/.test(e.message) && /Existing workspaces:.*development\//.test(e.message)
+  );
+  assert.equal(seen.specs.length, 0);
+});
+
+test("QA: with no task-graph source and a bogus text hint, it fails loudly instead of testing an empty folder", async () => {
+  await assert.rejects(
+    runCodingLoop({
+      ...baseQa(id("qa"), null),
+      requestedSourceWorkspace: "development/kanban-board",
+      generate: async () => assert.fail("model must not run"),
+      runSandbox: fakeSandbox(newSeen(), () => ({ exitCode: 0, out: "" })),
+    }),
+    WorkspaceNotFoundError
+  );
+});
+
+test("QA: a Dev build with no recorded verification is refused", async () => {
+  const devId = id("dev");
+  put(workspaceDirFor("development", devId), "server.js", "// never verified");
+  await assert.rejects(
+    runCodingLoop({
+      ...baseQa(id("qa"), devId),
+      generate: async () => assert.fail("model must not run"),
+      runSandbox: fakeSandbox(newSeen(), () => ({ exitCode: 0, out: "" })),
+    }),
+    (e: unknown) => e instanceof BuildIntegrityError && /no recorded verification/.test(e.message)
+  );
+});
+
+test("QA: a build that changed after Dev verified it is refused (stale or tampered)", async () => {
+  const devId = id("dev");
+  const dir = makeVerifiedBuild(devId);
+  put(dir, "server.js", "// changed after verification");
+  await assert.rejects(
+    runCodingLoop({
+      ...baseQa(id("qa"), devId),
+      generate: async () => assert.fail("model must not run"),
+      runSandbox: fakeSandbox(newSeen(), () => ({ exitCode: 0, out: "" })),
+    }),
+    (e: unknown) => e instanceof BuildIntegrityError && /does not match the build Dev verified/.test(e.message)
+  );
+});
+
+test("QA: if Dev's own verification does not reproduce on a clean copy, that is a defect (no model turns spent)", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: async () => assert.fail("no tokens should be spent when the baseline fails"),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 1, out: "# tests 3\n# pass 2\n# fail 1\n" })),
+  });
+  assert.equal(res.passed, false);
+  assert.equal(res.defect, true);
+  assert.equal(res.failureKind, "baseline_failed");
+  assert.equal(res.turns, 0);
+  assert.match(res.summary, /does not reproduce/);
+  assert.equal(res.baseline?.exitCode, 1);
+});
+
+test("QA: a baseline that exits 0 but executes no tests is also a defect", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: async () => assert.fail("no model"),
+    runSandbox: fakeSandbox(newSeen(), () => ({ exitCode: 0, out: "all good\n" })),
+  });
+  assert.equal(res.defect, true);
+  assert.equal(res.failureKind, "baseline_failed");
+});
+
+test("QA can only write under tests/ and cannot touch the build under test", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const seen = newSeen();
+  const qaId = id("qa");
+  await runCodingLoop({
+    ...baseQa(qaId, devId),
+    maxTurns: 3,
+    generate: scripted(
+      [
+        [
+          call("write_file", { path: "app/server.js", content: "// patched so tests pass" }),
+          call("write_file", { path: "server.js", content: "// mock server" }),
+          call("write_file", { path: "tests/ok.test.js", content: "// fine" }),
+        ],
+        [call("list_files")],
+        [call("finish", { verdict: "pass", summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(3) })),
+  });
+  assert.match(String(seen.responses[0].error), /only write test files under tests/);
+  assert.match(String(seen.responses[1].error), /only write test files under tests/);
+  assert.equal(seen.responses[2].ok, true);
+  assert.equal(fs.readFileSync(path.join(workspaceDirFor("qa-testing", qaId), "app", "server.js"), "utf-8"), "// app");
+});
+
+test("QA: cannot pass without writing tests, or with a run that executes none", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    maxTurns: 5,
+    generate: scripted(
+      [
+        [call("run_sandbox", { command: "node --test" })], // reruns Dev's tests: passes, but QA wrote none
+        [call("finish", { verdict: "pass", summary: "looks good" })],
+        [call("write_file", { path: "tests/a.test.js", content: "x" })],
+        [call("finish", { verdict: "pass", summary: "looks good" })], // dirty
+        [call("run_sandbox", { command: "echo checking" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) => (spec.command === "node --test" ? { exitCode: 0, out: TAP(3) } : { exitCode: 0, out: "checking\n" })),
+  });
+  assert.equal(res.passed, false);
+  assert.match(String(seen.responses[1].error), /not written any acceptance tests/);
+  assert.match(String(seen.responses[3].error), /files changed since the last run/);
+});
+
+test("QA: 'fail' needs evidence and a defect list; with both, it is reported as a defect", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: scripted(
+      [
+        [call("finish", { verdict: "fail", summary: "broken", defects: "cards do not persist" })], // no run yet
+        [call("write_file", { path: "tests/persist.test.js", content: "x" })],
+        [call("run_sandbox", { command: "node --test tests/" })],
+        [call("finish", { verdict: "fail", summary: "broken" })], // no defects text
+        [call("finish", { verdict: "fail", summary: "broken", defects: "REQ-2: cards do not persist after reload.\nSteps: ..." })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) =>
+      spec.command === "node --test tests/" ? { exitCode: 1, out: "# tests 2\n# pass 1\n# fail 1\n" } : { exitCode: 0, out: TAP(3) }
+    ),
+  });
+  assert.match(String(seen.responses[0].error), /needs evidence/);
+  assert.match(String(seen.responses[3].error), /Provide the defects/);
+  assert.equal(res.passed, false);
+  assert.equal(res.defect, true);
+  assert.equal(res.failureKind, "defects_found");
+  assert.match(res.summary, /cards do not persist after reload/);
+});
+
+test("QA: if the build under test changes during QA, the verdict is void", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const qaId = id("qa");
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(qaId, devId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "tests/a.test.js", content: "x" })],
+        [call("run_sandbox", { command: "node --test tests/" })],
+        [call("finish", { verdict: "pass", summary: "ok" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec, workspaceDir }) => {
+      if (spec.command === "node --test tests/") fs.writeFileSync(path.join(workspaceDir, "app", "server.js"), "// modified in the sandbox");
+      return { exitCode: 0, out: TAP(4) };
+    }),
+  });
+  assert.equal(res.passed, false);
+  assert.equal(res.failureKind, "app_modified");
+});
+
+test("QA happy path records evidence for both the Dev baseline and QA's own run", async () => {
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  const seen = newSeen();
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "tests/kanban.test.js", content: "x" })],
+        [call("run_sandbox", { command: "node --test tests/" })],
+        [call("finish", { verdict: "pass", summary: "REQ-1..4 verified" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, ({ spec }) => ({ exitCode: 0, out: TAP(spec.command.includes("tests/") ? 5 : 3) })),
+  });
+  assert.equal(res.passed, true);
+  assert.equal(res.defect, false);
+  assert.match(res.summary, /5 tests/);
+  assert.match(res.summary, /Dev baseline `node --test` · 3 tests/);
+  assert.deepEqual(seen.tools[0], ["list_files", "read_file", "write_file", "run_sandbox", "finish"]);
+});

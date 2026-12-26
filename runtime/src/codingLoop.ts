@@ -1,259 +1,659 @@
-import { FunctionDeclaration, GoogleGenAI, Type } from "@google/genai";
+import { FunctionDeclaration, Type } from "@google/genai";
 import fs from "node:fs";
 import path from "node:path";
-import { ENV, ROOT_DIR } from "./config.js";
-import { runInDockerSandbox } from "./sandbox.js";
+import { GenerateParams, generateWithRetry } from "./llm.js";
+import { runInDockerSandbox, SandboxResult, SandboxSpec } from "./sandbox.js";
+import {
+  BuildIntegrityError,
+  copyWorkspace,
+  countTestsExecuted,
+  hashTree,
+  looksLikeTestRunner,
+  readVerification,
+  RESERVED_DIR,
+  resolveInside,
+  resolveSourceWorkspace,
+  VerificationRecord,
+  walkFiles,
+  workspaceDirFor,
+  writeVerification,
+} from "./workspaces.js";
 
-const genai = new GoogleGenAI({ apiKey: ENV.geminiApiKey });
+/**
+ * Multi-turn tool loop for the Development and QA departments.
+ *
+ * Design rule: the model proposes, the runtime decides. A run only counts as verification when
+ *   - the command is a recognisable test runner,
+ *   - it exited 0,
+ *   - it actually executed at least `minTests` tests,
+ *   - and nothing was written since it ran.
+ * Dev's passing run is recorded by the runtime (.factory/verify.json). QA's runtime replays that
+ * exact command on a clean copy of the verified tree before the QA model does anything, mounts the
+ * build read-only, lets QA write only under tests/, and re-hashes the build at the end.
+ */
 
-const TOOL_DECLARATIONS: FunctionDeclaration[] = [
-  {
-    name: "list_files",
-    description: "List files in the current workspace (and /app if sourceWorkspace is mounted).",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        subdir: { type: Type.STRING, description: "Optional relative subdirectory, e.g. '.' or 'app'" },
-      },
-    },
-  },
-  {
-    name: "read_file",
-    description: "Read a text file from the workspace (e.g. 'package.json' or 'app/server.js').",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        path: { type: Type.STRING, description: "Relative path inside the workspace" },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "write_file",
-    description: "Write or overwrite a file inside the workspace.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        path: { type: Type.STRING, description: "Relative path inside the workspace" },
-        content: { type: Type.STRING, description: "Full file contents" },
-      },
-      required: ["path", "content"],
-    },
-  },
-  {
-    name: "run_sandbox",
-    description:
-      "Execute a shell command inside the isolated Docker sandbox (--network=none). Use this to run builds, unit tests, and smoke checks.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        command: { type: Type.STRING, description: "Shell command to execute" },
-        image: { type: Type.STRING, description: "Optional Docker image (default node:22-alpine)" },
-      },
-      required: ["command"],
-    },
-  },
-  {
-    name: "finish",
-    description:
-      "Complete the engineering/QA task ONLY after run_sandbox has exited 0 on your latest changes.",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        summary: { type: Type.STRING, description: "Concise Markdown summary for Slack" },
-      },
-      required: ["summary"],
-    },
-  },
-];
+type Part = Record<string, unknown>;
+export interface Content {
+  role: "user" | "model";
+  parts: Part[];
+}
+export interface LoopResponse {
+  parts: Part[];
+  usage?: { promptTokenCount?: number; candidatesTokenCount?: number };
+}
+export type GenerateFn = (args: {
+  model: string;
+  contents: Content[];
+  tools: FunctionDeclaration[];
+}) => Promise<LoopResponse>;
 
-function walkFiles(dir: string, base: string, out: string[] = []): string[] {
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "node_modules" || entry.name === ".git") continue;
-    const full = path.join(dir, entry.name);
-    const rel = path.relative(base, full);
-    if (entry.isDirectory()) walkFiles(full, base, out);
-    else out.push(rel);
-  }
-  return out;
+const defaultGenerate: GenerateFn = async ({ model, contents, tools }) => {
+  const resp = await generateWithRetry({
+    model,
+    contents: contents as unknown as GenerateParams["contents"],
+    config: { tools: [{ functionDeclarations: tools }] },
+  });
+  return {
+    parts: (resp.candidates?.[0]?.content?.parts ?? []) as Part[],
+    usage: resp.usageMetadata,
+  };
+};
+
+// --- Tool declarations -----------------------------------------------------------------------
+
+const listFiles: FunctionDeclaration = {
+  name: "list_files",
+  description:
+    "List files in the workspace (node_modules, .git and runtime folders are hidden). QA: the build under test is under 'app'.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      subdir: { type: Type.STRING, description: "Relative directory, default '.'" },
+    },
+  },
+};
+const readFile: FunctionDeclaration = {
+  name: "read_file",
+  description: "Read a text file from the workspace (first 12,000 characters).",
+  parameters: {
+    type: Type.OBJECT,
+    properties: { path: { type: Type.STRING, description: "Relative path, e.g. 'server.js' or 'app/server.js'" } },
+    required: ["path"],
+  },
+};
+const writeFile: FunctionDeclaration = {
+  name: "write_file",
+  description: "Create or overwrite a file. Any write invalidates earlier test runs: re-run before finishing.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      path: { type: Type.STRING, description: "Relative path inside the workspace" },
+      content: { type: Type.STRING, description: "Full file contents" },
+    },
+    required: ["path", "content"],
+  },
+};
+const runSandboxDecl: FunctionDeclaration = {
+  name: "run_sandbox",
+  description:
+    "Run a shell command in the isolated Docker sandbox. NO network. Use a real test runner (e.g. `node --test`, `npm test`, `pytest`) so the runtime can count executed tests.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      command: { type: Type.STRING, description: "Shell command" },
+      workdir: { type: Type.STRING, description: "Directory relative to the workspace root (default '.')" },
+      image: {
+        type: Type.STRING,
+        description: "node:22-alpine (default), python:3.12-alpine, alpine:3.20 or ubuntu:24.04",
+      },
+    },
+    required: ["command"],
+  },
+};
+const installDeps: FunctionDeclaration = {
+  name: "install_dependencies",
+  description:
+    "Install npm packages from package.json into the workspace (`npm ci`/`npm install --ignore-scripts`, network enabled for this step only). Takes no arguments; you cannot change the command.",
+  parameters: { type: Type.OBJECT, properties: {} },
+};
+const finishDev: FunctionDeclaration = {
+  name: "finish",
+  description:
+    "Finish ONLY when the latest run_sandbox was a recognised test runner, exited 0, executed tests, and no file changed since. The runtime checks this and records the run for QA.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: { summary: { type: Type.STRING, description: "Concise Markdown summary: architecture, endpoints, how to run" } },
+    required: ["summary"],
+  },
+};
+const finishQa: FunctionDeclaration = {
+  name: "finish",
+  description:
+    "Report the verdict. 'pass' needs a passing test-backed run of YOUR tests (under tests/) after your last write. 'fail' needs a failing test-backed run as evidence and a list of defects.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      verdict: { type: Type.STRING, description: "'pass' or 'fail'" },
+      summary: { type: Type.STRING, description: "Concise Markdown report mapped to the requirements" },
+      defects: {
+        type: Type.STRING,
+        description: "For 'fail': each defect with reproduction steps, expected vs actual",
+      },
+    },
+    required: ["verdict", "summary"],
+  },
+};
+
+export function toolsFor(department: "development" | "qa-testing", allowInstall: boolean): FunctionDeclaration[] {
+  if (department === "qa-testing") return [listFiles, readFile, writeFile, runSandboxDecl, finishQa];
+  return allowInstall
+    ? [listFiles, readFile, writeFile, installDeps, runSandboxDecl, finishDev]
+    : [listFiles, readFile, writeFile, runSandboxDecl, finishDev];
+}
+
+const DEV_PROTOCOL = `## TOOL PROTOCOL (Development)
+You work in a private workspace through tools. Never paste source code into chat; create it with write_file.
+1. Briefly plan, then write the application AND automated tests. Tests must exercise real behaviour (responses, state changes, validation errors), not just assert true.
+2. Only install_dependencies has network access. Prefer dependency-free Node (built-in http, node:test) unless a package is clearly needed. If you need packages, write package.json first, then call install_dependencies.
+3. Verify with run_sandbox using a recognised test runner, e.g. \`node --test\` or \`npm test\`. Commands that run no tests (echo, true, ls) never count.
+4. Call finish only after the latest run exited 0 with tests executed and no file changed since. The runtime records that exact run, and QA replays it on a clean copy of this tree.
+You cannot create or edit .factory/, node_modules/ or .git/.`;
+
+const QA_PROTOCOL = `## TOOL PROTOCOL (QA)
+The build under test is mounted READ-ONLY at /workspace/app (also visible as 'app/' via list_files/read_file). Do not try to change it.
+The runtime has already replayed Dev's own verification on a clean copy; its result is above.
+1. Read the requirements/acceptance criteria and the code. Write independent acceptance tests under tests/ with write_file (you may ONLY write under tests/). Derive them from the requirements, not from the code's current behaviour.
+2. Run them with run_sandbox from the workspace root using a recognised test runner, e.g. \`node --test tests/\`. Your tests can start the app from ../app (if the app writes files, copy it first: \`cp -r /workspace/app /tmp/app\`).
+3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.`;
+
+// --- Public types ----------------------------------------------------------------------------
+
+export type FailureKind =
+  | "no_finish"
+  | "max_turns"
+  | "baseline_failed"
+  | "defects_found"
+  | "app_modified";
+
+export interface CodingLoopParams {
+  department: "development" | "qa-testing";
+  taskId: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  /** QA: upstream task from the DB (authoritative). */
+  sourceTaskId?: string | null;
+  /** QA: workspace named in message text (untrusted; fallback only). */
+  requestedSourceWorkspace?: string | null;
+  maxTurns?: number;
+  /** Minimum tests a verifying run must execute (default env LOOP_MIN_TESTS or 1). */
+  minTests?: number;
+  /** Default: env LOOP_ALLOW_INSTALL !== "false". */
+  allowInstall?: boolean;
+  /** Called before every model turn (budget check). May throw to abort. */
+  beforeTurn?: (turn: number) => Promise<void>;
+  /** Called after every model turn with token usage (cost accounting survives crashes). */
+  onUsage?: (usage: { promptTokenCount?: number; candidatesTokenCount?: number }) => Promise<void>;
+  generate?: GenerateFn;
+  runSandbox?: (p: {
+    department: string;
+    taskId: string;
+    spec: SandboxSpec;
+    timeoutMs?: number;
+  }) => Promise<SandboxResult>;
 }
 
 export interface CodingLoopResult {
   passed: boolean;
+  /** QA found a real defect in the build: route back to Dev instead of retrying QA. */
+  defect: boolean;
+  failureKind?: FailureKind;
   summary: string;
   lastExitCode: number;
   lastStdout: string;
   lastStderr: string;
   totalInputTokens: number;
   totalOutputTokens: number;
+  turns: number;
+  /** Dev: the verification the runtime recorded. QA: the Dev verification that was replayed. */
+  verification?: VerificationRecord;
+  baseline?: { exitCode: number; tests: number; command: string };
+  notes: string[];
 }
 
-export async function runCodingLoop(params: {
-  department: "development" | "qa-testing";
-  taskId: string;
-  model: string;
-  systemPrompt: string;
-  userPrompt: string;
-  sourceWorkspace?: string;
-  maxTurns?: number;
-}): Promise<CodingLoopResult> {
-  const safeTaskId = params.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const workspaceDir = path.resolve(ROOT_DIR, "workspaces", params.department, safeTaskId);
-  fs.mkdirSync(workspaceDir, { recursive: true });
+interface RunRecord {
+  command: string;
+  image: string;
+  workdir: string;
+  exitCode: number;
+  tests: number;
+  isRunner: boolean;
+  stdout: string;
+  stderr: string;
+}
 
-  // Pre-stage upstream workspace into <workspaceDir>/app if provided
-  if (params.sourceWorkspace) {
-    const workspacesRoot = path.resolve(ROOT_DIR, "workspaces");
-    const srcDir = path.resolve(workspacesRoot, params.sourceWorkspace);
-    if (srcDir.startsWith(workspacesRoot + path.sep) && fs.existsSync(srcDir)) {
-      fs.cpSync(srcDir, path.join(workspaceDir, "app"), {
-        recursive: true,
-        filter: (s) => !s.includes(`${path.sep}node_modules`) && !s.includes(`${path.sep}.git`),
+const MAX_WRITE_BYTES = 200_000;
+
+export function validateWritePath(rel: string, isQa: boolean): string {
+  const norm = path.posix.normalize(String(rel).replace(/\\/g, "/")).replace(/^\.\//, "");
+  if (!norm || norm === "." || norm.startsWith("/") || norm === ".." || norm.startsWith("../")) {
+    throw new Error("Invalid path");
+  }
+  const first = norm.split("/")[0];
+  if (first === RESERVED_DIR || first === "node_modules" || first === ".git") {
+    throw new Error(`Writing to ${first}/ is not allowed`);
+  }
+  if (isQa && first !== "tests") {
+    throw new Error(
+      "QA may only write test files under tests/ (app/ is the read-only build under test)"
+    );
+  }
+  return norm;
+}
+
+function assertReadable(rel: string): string {
+  const norm = path.posix.normalize(String(rel).replace(/\\/g, "/")).replace(/^\.\//, "");
+  if (norm === RESERVED_DIR || norm.startsWith(`${RESERVED_DIR}/`)) {
+    throw new Error(`${RESERVED_DIR}/ is reserved for the runtime`);
+  }
+  return norm || ".";
+}
+
+function verificationProblems(run: RunRecord | null, dirty: boolean, minTests: number): string[] {
+  const problems: string[] = [];
+  if (!run) return ["run your tests with run_sandbox first"];
+  if (dirty) problems.push("files changed since the last run: run the tests again");
+  if (run.exitCode !== 0) problems.push(`the last run exited ${run.exitCode}`);
+  if (!run.isRunner) {
+    problems.push(
+      "the last command is not a recognised test runner (use e.g. `node --test`, `npm test`, `pytest`, `vitest`)"
+    );
+  }
+  if (run.tests < minTests) {
+    problems.push(
+      `the last run executed ${run.tests} test(s); at least ${minTests} required. A command that runs no tests proves nothing`
+    );
+  }
+  return problems;
+}
+
+function emptyResult(over: Partial<CodingLoopResult>): CodingLoopResult {
+  return {
+    passed: false,
+    defect: false,
+    summary: "",
+    lastExitCode: 1,
+    lastStdout: "",
+    lastStderr: "",
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    turns: 0,
+    notes: [],
+    ...over,
+  };
+}
+
+// --- The loop --------------------------------------------------------------------------------
+
+export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoopResult> {
+  const isQa = params.department === "qa-testing";
+  const generate = params.generate ?? defaultGenerate;
+  const runSandbox = params.runSandbox ?? runInDockerSandbox;
+  const minTests = params.minTests ?? Math.max(1, Number(process.env.LOOP_MIN_TESTS ?? 1));
+  const allowInstall = !isQa && (params.allowInstall ?? process.env.LOOP_ALLOW_INSTALL !== "false");
+  const maxTurns = params.maxTurns ?? (isQa ? 16 : 24);
+  const notes: string[] = [];
+
+  const workspaceDir = workspaceDirFor(params.department, params.taskId);
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  const appDir = path.join(workspaceDir, "app");
+
+  // ---- QA preflight: stage the verified build, then replay Dev's own verification ----------
+  let devVerification: VerificationRecord | null = null;
+  let baseline: CodingLoopResult["baseline"];
+  let baselineLine = "";
+
+  if (isQa) {
+    // Throws WorkspaceNotFoundError (non-retryable, lists what exists) rather than testing nothing.
+    const src = resolveSourceWorkspace({
+      sourceTaskId: params.sourceTaskId,
+      requested: params.requestedSourceWorkspace,
+    });
+    if (src.ignoredRequest) {
+      notes.push(
+        `Ignored workspace "${src.ignoredRequest}" named in message text; used ${src.relPath} from the task graph.`
+      );
+    }
+    devVerification = readVerification(src.dir);
+    if (!devVerification) {
+      throw new BuildIntegrityError(
+        `Dev workspace ${src.relPath} has no recorded verification (.factory/verify.json). ` +
+          `Dev must finish a passing, test-backed run first (re-run the Development task).`
+      );
+    }
+
+    copyWorkspace(src.dir, appDir, { includeNodeModules: true });
+    const stagedHash = hashTree(appDir);
+    if (stagedHash !== devVerification.treeHash) {
+      throw new BuildIntegrityError(
+        `Staged copy of ${src.relPath} does not match the build Dev verified ` +
+          `(expected ${devVerification.treeHash.slice(0, 12)}, got ${stagedHash.slice(0, 12)}). ` +
+          `The workspace changed after verification; re-run the Development task.`
+      );
+    }
+
+    // Replay Dev's verification in a scratch copy laid out exactly like Dev's workspace.
+    const baselineTaskId = `${params.taskId}-baseline`;
+    const baselineDir = workspaceDirFor(params.department, baselineTaskId);
+    copyWorkspace(src.dir, baselineDir, { includeNodeModules: true });
+    const base = await runSandbox({
+      department: params.department,
+      taskId: baselineTaskId,
+      spec: {
+        command: devVerification.command,
+        image: devVerification.image,
+        workdir: devVerification.workdir || undefined,
+        allowNetwork: false,
+      },
+    });
+    const baseTests = countTestsExecuted(base.fullOutput);
+    baseline = { exitCode: base.exitCode, tests: baseTests, command: devVerification.command };
+    if (base.exitCode !== 0 || baseTests < minTests) {
+      return emptyResult({
+        defect: true,
+        failureKind: "baseline_failed",
+        summary:
+          `Dev's own verification does not reproduce on a clean copy of the build.\n` +
+          `Command: \`${devVerification.command}\`\nExit code: ${base.exitCode}, tests executed: ${baseTests} ` +
+          `(Dev recorded ${devVerification.testsExecuted}).\n\nstdout (tail):\n${base.stdout.slice(-1500)}\n\nstderr (tail):\n${base.stderr.slice(-1500)}`,
+        lastExitCode: base.exitCode,
+        lastStdout: base.stdout,
+        lastStderr: base.stderr,
+        verification: devVerification,
+        baseline,
+        notes,
       });
     }
+    baselineLine =
+      `\n\n## Runtime baseline (already done)\nThe runtime replayed Dev's verification \`${devVerification.command}\` on a clean copy: ` +
+      `exit 0, ${baseTests} tests executed. Your job is independent acceptance testing against the requirements.`;
   }
 
-  const maxTurns = params.maxTurns ?? 12;
-  let passed = false;
-  let lastExitCode = 1;
-  let lastStdout = "";
-  let lastStderr = "";
-  let totalInputTokens = 0;
-  let totalOutputTokens = 0;
-  let hasWrittenSinceLastRun = false;
-
-  const contents: Array<{ role: "user" | "model"; parts: Array<Record<string, unknown>> }> = [
+  // ---- Conversation ---------------------------------------------------------------------
+  const tools = toolsFor(params.department, allowInstall);
+  const contents: Content[] = [
     {
       role: "user",
       parts: [
         {
-          text: `${params.systemPrompt}\n\n---\nTask:\n${params.userPrompt}\n\nUse the provided tools (list_files, read_file, write_file, run_sandbox, finish) to implement and verify in the workspace. Note: run_sandbox runs with --network=none, so write self-contained Node/Python tests or use built-in modules when external packages aren't pre-installed. You MUST achieve run_sandbox exitCode 0 before calling finish.`,
+          text: `${params.systemPrompt}\n\n---\n${isQa ? QA_PROTOCOL : DEV_PROTOCOL}${baselineLine}\n\n---\nTask:\n${params.userPrompt}`,
         },
       ],
     },
   ];
 
-  for (let turn = 1; turn <= maxTurns; turn++) {
-    const resp = await genai.models.generateContent({
-      model: params.model,
-      contents,
-      config: {
-        tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
-      },
+  let totalIn = 0;
+  let totalOut = 0;
+  let turns = 0;
+  let nudges = 0;
+  let dirty = false;
+  let lastRun: RunRecord | null = null;
+
+  const finishResult = (over: Partial<CodingLoopResult>): CodingLoopResult =>
+    emptyResult({
+      lastExitCode: lastRun?.exitCode ?? 1,
+      lastStdout: lastRun?.stdout ?? "",
+      lastStderr: lastRun?.stderr ?? "",
+      totalInputTokens: totalIn,
+      totalOutputTokens: totalOut,
+      turns,
+      baseline,
+      verification: devVerification ?? undefined,
+      notes,
+      ...over,
     });
 
-    totalInputTokens += resp.usageMetadata?.promptTokenCount ?? 0;
-    totalOutputTokens += resp.usageMetadata?.candidatesTokenCount ?? 0;
+  type ToolOutcome = { result: Record<string, unknown>; done?: CodingLoopResult };
 
-    const candidate = resp.candidates?.[0];
-    const parts = (candidate?.content?.parts ?? []) as Array<Record<string, unknown>>;
-    contents.push({ role: "model", parts });
+  async function execTool(name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+    try {
+      switch (name) {
+        case "list_files": {
+          const sub = assertReadable(String(args.subdir ?? "."));
+          const target = resolveInside(workspaceDir, sub);
+          const files = walkFiles(target, workspaceDir);
+          return { result: { files: files.slice(0, 200), truncated: files.length > 200 } };
+        }
+        case "read_file": {
+          const rel = assertReadable(String(args.path ?? ""));
+          const target = resolveInside(workspaceDir, rel);
+          if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+            return { result: { error: `File not found: ${rel}` } };
+          }
+          return { result: { content: fs.readFileSync(target, "utf-8").slice(0, 12_000) } };
+        }
+        case "write_file": {
+          const rel = validateWritePath(String(args.path ?? ""), isQa);
+          const content = String(args.content ?? "");
+          if (Buffer.byteLength(content) > MAX_WRITE_BYTES) {
+            return { result: { error: `File too large (max ${MAX_WRITE_BYTES} bytes)` } };
+          }
+          const target = resolveInside(workspaceDir, rel);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          resolveInside(workspaceDir, rel); // re-check after creating parents
+          fs.writeFileSync(target, content, "utf-8");
+          dirty = true;
+          return { result: { ok: true, path: rel, bytes: Buffer.byteLength(content) } };
+        }
+        case "install_dependencies": {
+          if (!allowInstall) return { result: { error: "install_dependencies is disabled" } };
+          if (!fs.existsSync(path.join(workspaceDir, "package.json"))) {
+            return { result: { error: "No package.json in the workspace root. Write it first." } };
+          }
+          const hasLock = fs.existsSync(path.join(workspaceDir, "package-lock.json"));
+          const res = await runSandbox({
+            department: params.department,
+            taskId: params.taskId,
+            timeoutMs: 180_000,
+            spec: {
+              command: `${hasLock ? "npm ci" : "npm install"} --ignore-scripts --no-audit --no-fund`,
+              image: "node:22-alpine",
+              allowNetwork: true,
+            },
+          });
+          dirty = true; // dependencies changed: tests must be re-run
+          return {
+            result: {
+              exitCode: res.exitCode,
+              stdout: res.stdout.slice(-1500),
+              stderr: res.stderr.slice(-1500),
+              note: "Lifecycle scripts are disabled. Re-run your tests before finishing.",
+            },
+          };
+        }
+        case "run_sandbox": {
+          const command = String(args.command ?? "").trim();
+          if (!command) return { result: { error: "command is required" } };
+          const workdir = args.workdir ? String(args.workdir).trim() : "";
+          const res = await runSandbox({
+            department: params.department,
+            taskId: params.taskId,
+            spec: {
+              command,
+              image: args.image ? String(args.image) : undefined,
+              workdir: workdir && workdir !== "." ? workdir : undefined,
+              allowNetwork: false,
+              readOnlyApp: isQa,
+            },
+          });
+          const tests = countTestsExecuted(res.fullOutput);
+          const isRunner = looksLikeTestRunner(command);
+          lastRun = {
+            command,
+            image: res.image,
+            workdir: workdir && workdir !== "." ? workdir : "",
+            exitCode: res.exitCode,
+            tests,
+            isRunner,
+            stdout: res.stdout,
+            stderr: res.stderr,
+          };
+          dirty = false;
+          return {
+            result: {
+              exitCode: res.exitCode,
+              testsExecuted: tests,
+              isRecognisedTestRunner: isRunner,
+              image: res.image,
+              stdout: res.stdout.slice(0, 3000),
+              stderr: res.stderr.slice(0, 2000),
+            },
+          };
+        }
+        case "finish":
+          return finishTool(args);
+        default:
+          return { result: { error: `Unknown tool: ${name}` } };
+      }
+    } catch (err) {
+      return { result: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
 
-    const calls = parts.filter((p) => "functionCall" in p);
-    if (calls.length === 0) {
-      const text = resp.text ?? "";
+  function finishTool(args: Record<string, unknown>): ToolOutcome {
+    const summary = String(args.summary ?? "").trim() || "(no summary)";
+
+    if (!isQa) {
+      const problems = verificationProblems(lastRun, dirty, minTests);
+      if (problems.length > 0 || !lastRun) {
+        return { result: { error: `Cannot finish yet: ${problems.join("; ")}.` } };
+      }
+      const record: VerificationRecord = {
+        command: lastRun.command,
+        image: lastRun.image,
+        workdir: lastRun.workdir,
+        testsExecuted: lastRun.tests,
+        treeHash: hashTree(workspaceDir),
+        ranAt: new Date().toISOString(),
+        devTaskId: params.taskId,
+      };
+      writeVerification(workspaceDir, record);
       return {
-        passed,
-        summary: text || "Completed without calling finish().",
-        lastExitCode,
-        lastStdout,
-        lastStderr,
-        totalInputTokens,
-        totalOutputTokens,
+        result: { ok: true },
+        done: finishResult({
+          passed: true,
+          summary: `${summary}\n\n_Verification:_ \`${record.command}\` · ${record.testsExecuted} tests · tree \`${record.treeHash.slice(0, 12)}\``,
+          verification: record,
+        }),
       };
     }
 
-    const toolResponses: Array<Record<string, unknown>> = [];
-
-    for (const part of calls) {
-      const fc = part.functionCall as { name: string; args?: Record<string, unknown> };
-      const args = fc.args ?? {};
-      let resultObj: Record<string, unknown>;
-
-      try {
-        if (fc.name === "list_files") {
-          const subdir = String(args.subdir ?? ".");
-          const targetDir = path.resolve(workspaceDir, subdir);
-          if (!targetDir.startsWith(workspaceDir)) throw new Error("Invalid path");
-          resultObj = { files: walkFiles(targetDir, workspaceDir).slice(0, 100) };
-        } else if (fc.name === "read_file") {
-          const rel = String(args.path ?? "");
-          const target = path.resolve(workspaceDir, rel);
-          if (!target.startsWith(workspaceDir + path.sep)) throw new Error("Invalid path");
-          resultObj = fs.existsSync(target)
-            ? { content: fs.readFileSync(target, "utf-8").slice(0, 12000) }
-            : { error: `File not found: ${rel}` };
-        } else if (fc.name === "write_file") {
-          const rel = String(args.path ?? "");
-          const content = String(args.content ?? "");
-          const target = path.resolve(workspaceDir, rel);
-          if (!target.startsWith(workspaceDir + path.sep)) throw new Error("Invalid path");
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(target, content, "utf-8");
-          hasWrittenSinceLastRun = true;
-          passed = false;
-          resultObj = { ok: true, path: rel, bytes: content.length };
-        } else if (fc.name === "run_sandbox") {
-          const cmd = String(args.command ?? "");
-          const image = args.image ? String(args.image) : undefined;
-          const runRes = await runInDockerSandbox({
-            department: params.department,
-            taskId: params.taskId,
-            spec: { command: cmd, image, allowNetwork: false },
-          });
-          lastExitCode = runRes.exitCode;
-          lastStdout = runRes.stdout;
-          lastStderr = runRes.stderr;
-          passed = runRes.exitCode === 0;
-          hasWrittenSinceLastRun = false;
-          resultObj = {
-            exitCode: runRes.exitCode,
-            stdout: runRes.stdout.slice(0, 3000),
-            stderr: runRes.stderr.slice(0, 2000),
-          };
-        } else if (fc.name === "finish") {
-          if (!passed || hasWrittenSinceLastRun) {
-            resultObj = {
-              error:
-                "Cannot finish yet: run_sandbox must pass with exitCode 0 after your latest write_file.",
-            };
-          } else {
-            return {
-              passed: true,
-              summary: String(args.summary ?? "Build & tests passed."),
-              lastExitCode,
-              lastStdout,
-              lastStderr,
-              totalInputTokens,
-              totalOutputTokens,
-            };
-          }
-        } else {
-          resultObj = { error: `Unknown tool: ${fc.name}` };
-        }
-      } catch (err) {
-        resultObj = { error: err instanceof Error ? err.message : String(err) };
-      }
-
-      toolResponses.push({
-        functionResponse: {
-          name: fc.name,
-          response: resultObj,
-        },
-      });
+    // QA
+    const verdict = String(args.verdict ?? "").toLowerCase();
+    if (verdict !== "pass" && verdict !== "fail") {
+      return { result: { error: "verdict must be 'pass' or 'fail'" } };
     }
 
-    contents.push({ role: "user", parts: toolResponses });
+    if (verdict === "fail") {
+      const defects = String(args.defects ?? "").trim();
+      if (!defects) return { result: { error: "Provide the defects (with reproduction steps) for a 'fail' verdict." } };
+      if (!lastRun || dirty || lastRun.tests < 1 || lastRun.exitCode === 0 || !lastRun.isRunner) {
+        return {
+          result: {
+            error:
+              "A 'fail' verdict needs evidence: a failing run (non-zero exit, tests executed, recognised test runner) after your last write.",
+          },
+        };
+      }
+      return {
+        result: { ok: true },
+        done: finishResult({
+          passed: false,
+          defect: true,
+          failureKind: "defects_found",
+          summary: `${summary}\n\n## Defects\n${defects}`,
+        }),
+      };
+    }
+
+    // verdict === "pass"
+    const problems = verificationProblems(lastRun, dirty, minTests);
+    const testsDir = path.join(workspaceDir, "tests");
+    if (walkFiles(testsDir, testsDir).length === 0) {
+      problems.push("you have not written any acceptance tests under tests/");
+    }
+    if (problems.length > 0) {
+      return { result: { error: `Cannot pass yet: ${problems.join("; ")}.` } };
+    }
+    if (devVerification && hashTree(appDir) !== devVerification.treeHash) {
+      return {
+        result: { ok: true },
+        done: finishResult({
+          passed: false,
+          failureKind: "app_modified",
+          summary:
+            "The build under test changed during QA (its hash no longer matches Dev's verified build). The result is void.",
+        }),
+      };
+    }
+    return {
+      result: { ok: true },
+      done: finishResult({
+        passed: true,
+        summary: `${summary}\n\n_QA evidence:_ \`${lastRun?.command}\` · ${lastRun?.tests} tests · Dev baseline \`${baseline?.command}\` · ${baseline?.tests} tests`,
+      }),
+    };
   }
 
-  return {
-    passed,
-    summary: `Reached max coding turns (${maxTurns}) with exitCode=${lastExitCode}.\n\nLast stderr:\n${lastStderr.slice(0, 1000)}`,
-    lastExitCode,
-    lastStdout,
-    lastStderr,
-    totalInputTokens,
-    totalOutputTokens,
-  };
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    turns = turn;
+    await params.beforeTurn?.(turn);
+
+    const resp = await generate({ model: params.model, contents, tools });
+    totalIn += resp.usage?.promptTokenCount ?? 0;
+    totalOut += resp.usage?.candidatesTokenCount ?? 0;
+    await params.onUsage?.(resp.usage ?? {});
+
+    contents.push({ role: "model", parts: resp.parts });
+    const calls = resp.parts.filter((p) => "functionCall" in p);
+
+    if (calls.length === 0) {
+      nudges++;
+      if (nudges > 2) {
+        const text = resp.parts
+          .map((p) => (typeof p.text === "string" ? p.text : ""))
+          .join("")
+          .trim();
+        return finishResult({
+          failureKind: "no_finish",
+          summary: `The agent stopped without calling finish().${text ? `\n\nLast message:\n${text.slice(0, 1200)}` : ""}`,
+        });
+      }
+      contents.push({
+        role: "user",
+        parts: [
+          {
+            text: "You must use the tools. Do not answer in prose. Continue: write files, run the tests with run_sandbox, and call finish only when the verification rules are met.",
+          },
+        ],
+      });
+      continue;
+    }
+
+    const responses: Part[] = [];
+    for (const part of calls) {
+      const fc = part.functionCall as { name: string; args?: Record<string, unknown> };
+      const outcome = await execTool(fc.name, fc.args ?? {});
+      if (outcome.done) return outcome.done;
+      responses.push({ functionResponse: { name: fc.name, response: outcome.result } });
+    }
+    contents.push({ role: "user", parts: responses });
+  }
+
+  return finishResult({
+    failureKind: "max_turns",
+    summary: `Reached the turn limit (${maxTurns}) without a verified result. Last run: ${
+      lastRun ? `\`${(lastRun as RunRecord).command}\` exit ${(lastRun as RunRecord).exitCode}, ${(lastRun as RunRecord).tests} tests` : "none"
+    }.`,
+  });
 }

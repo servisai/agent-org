@@ -70,3 +70,12 @@ The worker pulls jobs from Redis/BullMQ, runs `g-brain` context loading, Dev ↔
 ## Notes
 - **Restart after `config.yaml` or `.env` changes**: `tsx watch` auto-reloads `.ts` files, but `config.yaml` and `.env` are read on startup — press `Ctrl+C` and re-run `npm run dev:worker` / `npm run dev:slack` after editing them.
 - **Slack Channels**: Ensure your bot is invited (`/invite @YourBotName`) to `#agent-product-management`, `#agent-development`, `#agent-qa-testing`, `#agent-finance`, and `#agent-customer-service`.
+
+---
+
+## Dev → QA verification contract
+- **Workspaces follow the task graph.** QA's build under test is resolved from `tasks.source_task_id`, never from a folder name written by a model. A missing or empty source blocks the task with an explicit error listing the workspaces that exist (it no longer tests an empty folder).
+- **The runtime decides what counts as verification:** a recognised test runner (`node --test`, `npm test`, `pytest`, `vitest`, ...), exit `0`, at least `LOOP_MIN_TESTS` tests executed, and no file written since. Dev's passing run is recorded in `workspaces/development/<task>/.factory/verify.json` (never committed or deployed).
+- **QA replays Dev's run first** on a clean copy of the verified tree, mounts the build **read-only**, may only write `tests/`, and the build's hash is re-checked at the end. QA `fail` verdicts need a failing test-backed run and are routed back to Dev (max 2 fix rounds, then a human decides).
+- **Network:** `run_sandbox` is always offline; Dev gets one fixed `npm ci|install --ignore-scripts` step via `install_dependencies` (`LOOP_ALLOW_INSTALL=false` disables it).
+- Tests: `cd runtime && npm test` (no Docker, Redis or Slack needed).
