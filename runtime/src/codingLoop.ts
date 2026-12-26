@@ -8,10 +8,12 @@ import {
   BuildIntegrityError,
   copyWorkspace,
   countTestsExecuted,
+  deployabilityProblems,
   hashTree,
   looksLikeTestRunner,
   readVerification,
   RESERVED_DIR,
+  runnerFailedToLoad,
   resolveInside,
   resolveSourceWorkspace,
   VerificationRecord,
@@ -41,6 +43,8 @@ export interface Content {
 export interface LoopResponse {
   parts: Part[];
   usage?: TokenUsage;
+  /** Why the model stopped; the only diagnostic when `parts` is empty. */
+  finishReason?: string;
 }
 export type GenerateFn = (args: {
   model: string;
@@ -57,6 +61,7 @@ const defaultGenerate: GenerateFn = async ({ model, contents, tools }) => {
   return {
     parts: (resp.candidates?.[0]?.content?.parts ?? []) as Part[],
     usage: resp.usageMetadata,
+    finishReason: resp.candidates?.[0]?.finishReason ?? resp.promptFeedback?.blockReason,
   };
 };
 
@@ -156,21 +161,23 @@ const DEV_PROTOCOL = `## TOOL PROTOCOL (Development)
 You work in a private workspace through tools. Never paste source code into chat; create it with write_file.
 1. Briefly plan, then write the application AND automated tests. Tests must exercise real behaviour (responses, state changes, validation errors), not just assert true.
 2. Only install_dependencies has network access. Prefer dependency-free Node (built-in http, node:test) unless a package is clearly needed. If you need packages, write package.json first, then call install_dependencies.
-3. Verify with run_sandbox using a recognised test runner, e.g. \`node --test\` or \`npm test\`. Commands that run no tests (echo, true, ls) never count.
+3. Verify with run_sandbox using a recognised test runner, e.g. \`node --test\` or \`npm test\` (do not pass a directory to \`node --test\`; Node 22 rejects it). Commands that run no tests (echo, true, ls) never count.
 4. Call finish only after the latest run exited 0 with tests executed and no file changed since. The runtime records that exact run, and QA replays it on a clean copy of this tree.
+5. The build must be deployable. The runtime starts it with \`npm start\` in a container and sets the PORT environment variable. So the workspace root needs a package.json with a \`start\` script, even without dependencies (or a Dockerfile for other stacks), and the app must listen on \`process.env.PORT\` on all interfaces, not only localhost. Do not write docker-compose.yml: the runtime generates it and picks the port.
 You cannot create or edit .factory/, node_modules/ or .git/.`;
 
 const QA_PROTOCOL = `## TOOL PROTOCOL (QA)
 The build under test is mounted READ-ONLY at /workspace/app (also visible as 'app/' via list_files/read_file). Do not try to change it.
 The runtime has already replayed Dev's own verification on a clean copy; its result is above.
 1. Read the requirements/acceptance criteria and the code. Write independent acceptance tests under tests/ with write_file (you may ONLY write under tests/). Derive them from the requirements, not from the code's current behaviour.
-2. Run them with run_sandbox from the workspace root using a recognised test runner, e.g. \`node --test tests/\`. Your tests can start the app from ../app (if the app writes files, copy it first: \`cp -r /workspace/app /tmp/app\`).
+2. Run them with run_sandbox from the workspace root using a recognised test runner, e.g. \`node --test "tests/**/*.test.js"\` (name your files tests/<name>.test.js; do not pass a bare directory, Node 22 rejects it). Your tests can start the app from ../app (if the app writes files, copy it first: \`cp -r /workspace/app /tmp/app\`).
 3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.`;
 
 // --- Public types ----------------------------------------------------------------------------
 
 export type FailureKind =
   | "no_finish"
+  | "empty_response"
   | "max_turns"
   | "baseline_failed"
   | "defects_found"
@@ -191,6 +198,8 @@ export interface CodingLoopParams {
   minTests?: number;
   /** Default: env LOOP_ALLOW_INSTALL !== "false". */
   allowInstall?: boolean;
+  /** Dev: refuse to finish a build that deploy.ts could not start. */
+  requireDeployable?: boolean;
   /** Called before every model turn (budget check). May throw to abort. */
   beforeTurn?: (turn: number) => Promise<void>;
   /** Called after every model turn with token usage (cost accounting survives crashes). */
@@ -229,10 +238,15 @@ interface RunRecord {
   exitCode: number;
   tests: number;
   isRunner: boolean;
+  /** The runner could not load its target, so the result says nothing about the code. */
+  loadFailed: boolean;
   stdout: string;
   stderr: string;
 }
 
+const MAX_EMPTY_RESPONSES = 3;
+const LOAD_FAILED_HINT =
+  "The test runner could not load its target, so no test ran. Pass test files or a quoted glob, e.g. `node --test \"tests/**/*.test.js\"`, not a directory.";
 const MAX_WRITE_BYTES = 200_000;
 
 export function validateWritePath(rel: string, isQa: boolean): string {
@@ -397,6 +411,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   let totalOut = 0;
   let turns = 0;
   let nudges = 0;
+  let emptyResponses = 0;
   let dirty = false;
   let lastRun: RunRecord | null = null;
 
@@ -489,6 +504,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           });
           const tests = countTestsExecuted(res.fullOutput);
           const isRunner = looksLikeTestRunner(command);
+          const loadFailed = res.exitCode !== 0 && runnerFailedToLoad(res.fullOutput);
           lastRun = {
             command,
             image: res.image,
@@ -496,6 +512,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
             exitCode: res.exitCode,
             tests,
             isRunner,
+            loadFailed,
             stdout: res.stdout,
             stderr: res.stderr,
           };
@@ -508,6 +525,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
               image: res.image,
               stdout: res.stdout.slice(0, 3000),
               stderr: res.stderr.slice(0, 2000),
+              ...(loadFailed ? { hint: LOAD_FAILED_HINT } : {}),
             },
           };
         }
@@ -526,6 +544,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
 
     if (!isQa) {
       const problems = verificationProblems(lastRun, dirty, minTests);
+      if (params.requireDeployable) problems.push(...deployabilityProblems(workspaceDir));
       if (problems.length > 0 || !lastRun) {
         return { result: { error: `Cannot finish yet: ${problems.join("; ")}.` } };
       }
@@ -566,6 +585,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           },
         };
       }
+      if (lastRun.loadFailed) return { result: { error: `This run is not evidence of a defect. ${LOAD_FAILED_HINT}` } };
       return {
         result: { ok: true },
         done: finishResult({
@@ -615,6 +635,32 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     totalIn += billed.input;
     totalOut += billed.output;
     await params.onUsage?.(resp.usage ?? {});
+
+    if (resp.parts.length === 0) {
+      // Gemini can return no content (e.g. MALFORMED_FUNCTION_CALL) and rejects an empty turn in the
+      // history with a 400, so record a placeholder and ask again.
+      emptyResponses++;
+      const reason = resp.finishReason ?? "no reason given";
+      if (emptyResponses > MAX_EMPTY_RESPONSES) {
+        return finishResult({
+          failureKind: "empty_response",
+          summary: `The model returned ${emptyResponses} empty replies in a row (${reason}).`,
+        });
+      }
+      contents.push(
+        { role: "model", parts: [{ text: "(empty reply)" }] },
+        {
+          role: "user",
+          parts: [
+            {
+              text: `Your last reply was empty (${reason}) and nothing was executed. Try again with one valid tool call; write large files one at a time.`,
+            },
+          ],
+        }
+      );
+      continue;
+    }
+    emptyResponses = 0;
 
     contents.push({ role: "model", parts: resp.parts });
     const calls = resp.parts.filter((p) => "functionCall" in p);

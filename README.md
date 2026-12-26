@@ -78,4 +78,6 @@ The worker pulls jobs from Redis/BullMQ, runs `g-brain` context loading, Dev ↔
 - **The runtime decides what counts as verification:** a recognised test runner (`node --test`, `npm test`, `pytest`, `vitest`, ...), exit `0`, at least `LOOP_MIN_TESTS` tests executed, and no file written since. Dev's passing run is recorded in `workspaces/development/<task>/.factory/verify.json` (never committed or deployed).
 - **QA replays Dev's run first** on a clean copy of the verified tree, mounts the build **read-only**, may only write `tests/`, and the build's hash is re-checked at the end. QA `fail` verdicts need a failing test-backed run and are routed back to Dev (max 2 fix rounds, then a human decides).
 - **Network:** `run_sandbox` is always offline; Dev gets one fixed `npm ci|install --ignore-scripts` step via `install_dependencies` (`LOOP_ALLOW_INSTALL=false` disables it).
+- **Every fix round reaches QA**, even if Dev changed nothing. An unchanged build that was already tested is reported in the thread, not skipped silently.
+- **UAT deploys the build QA passed.** Each app and environment keeps its own port, starting at 4100.
 - Tests: `cd runtime && npm test` (no Docker, Redis or Slack needed).
