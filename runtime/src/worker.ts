@@ -972,7 +972,7 @@ async function handleCodingTask(args: {
         taskId: currentTask.root_task_id,
         department: "product-management",
         channelId: currentTask.root_channel_id,
-        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 4000)}\n\n${spec ? `Your PRD, as given to Development and QA:\n${specForPrompt(spec)}\n\n` : ""}Name every check QA lists as not tested, so the human who approves knows. Review against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
+        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 20_000)}\n\n${spec ? `Your PRD, as given to Development and QA:\n${specForPrompt(spec)}\n\n` : ""}Name every check QA lists as not tested or tested only in part, so the human who approves knows. Review against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
         requestedBy: "system:qa-passed",
         releaseSourceTaskId: devTaskId || undefined,
       },

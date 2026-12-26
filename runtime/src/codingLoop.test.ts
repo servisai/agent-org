@@ -723,11 +723,18 @@ const CHECKS = JSON.stringify({
   decisions: ["Use 'Required', not 'Missing'."],
 });
 
-/** Answers the checklist request, then plays the script. Keeps the first prompt of the tool loop. */
-function withChecklist(turns: Part[][], seen: Seen, prompts: string[]): GenerateFn {
+/**
+ * Answers the checklist requests and test reviews (`reviews` in order, then "no gaps"), and plays the
+ * script. Keeps the first prompt of the tool loop.
+ */
+function withChecklist(turns: Part[][], seen: Seen, prompts: string[], reviews: string[] = []): GenerateFn {
   const play = scripted(turns, seen);
   return async (args) => {
-    if (args.tools.length === 0) return { parts: [say(CHECKS)] };
+    if (args.tools.length === 0) {
+      const prompt = String(args.contents[0].parts[0].text);
+      if (prompt.startsWith("You review acceptance tests")) return { parts: [say(reviews.shift() ?? '{"gaps":[]}')] };
+      return { parts: [say(prompt.startsWith("Below are") ? '{"missing":[]}' : CHECKS)] };
+    }
     if (args.contents.length === 1) prompts.push(String(args.contents[0].parts[0].text));
     return play(args);
   };
@@ -851,4 +858,42 @@ test("a new attempt starts with what the earlier one did, and forgets it after a
   assert.match(prompts[1], /1\. write_file tests\/a\.test\.js/);
   assert.match(prompts[1], /\/\/ my acceptance test/);
   assert.doesNotMatch(prompts[2], /Earlier attempts/);
+});
+
+const GAP = JSON.stringify({ gaps: [{ id: "AC-2", missing: "also enter 101 and expect an error" }] });
+const PASS = call("finish", { verdict: "pass", summary: `ok ${"long ".repeat(3000)}` });
+
+function reviewedQa(seen: Seen, turns: Part[][], reviews: string[]) {
+  const dev = specBuild();
+  return runCodingLoop({
+    ...baseQa(id("qa"), dev),
+    specTaskId: dev,
+    browserImage: async () => "browser-image",
+    generate: withChecklist(turns, seen, [], reviews),
+    runSandbox: browserSandbox(seen, () => ({ exitCode: 0, out: "ok 1 - AC-1\nok 2 - AC-2\n# tests 2\n", opened: ["AC-1", "AC-2"] })),
+  });
+}
+
+test("QA: a test that covers only part of its check is sent back before a pass counts", async () => {
+  const seen = newSeen();
+  const res = await reviewedQa(seen, [[WRITE], [RUN], [PASS], [WRITE], [RUN], [PASS]], [GAP]);
+  assert.match(String(seen.responses.find((r) => r.error)?.error), /AC-2: also enter 101/);
+  assert.equal(res.passed, true);
+  assert.equal(res.turns, 6);
+  assert.doesNotMatch(res.summary, /only in part/);
+});
+
+test("QA: the test review cannot block forever; what stays open leads the report", async () => {
+  const seen = newSeen();
+  const res = await reviewedQa(seen, [[WRITE], [RUN], [PASS], [PASS], [PASS]], [GAP, GAP, GAP]);
+  assert.equal(res.passed, true);
+  assert.equal(res.turns, 5);
+  // before the model's own (here very long) text, so a shortened report still shows it
+  assert.match(res.summary.slice(0, 400), /^_Acceptance checks:_ 2 of 2 passed[\s\S]*only in part:\*\n- AC-2/);
+});
+
+test("QA: an unusable test review is reported, not hidden", async () => {
+  const res = await reviewedQa(newSeen(), [[WRITE], [RUN], [PASS]], ["fine by me"]);
+  assert.equal(res.passed, true);
+  assert.match(res.summary, /tests were not double-checked/);
 });
