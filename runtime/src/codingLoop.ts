@@ -421,7 +421,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
         case "list_files": {
           const sub = assertReadable(String(args.subdir ?? "."));
           const target = resolveInside(workspaceDir, sub);
-          const files = walkFiles(target, workspaceDir);
+          const files = walkFiles(target, fs.realpathSync(workspaceDir));
           return { result: { files: files.slice(0, 200), truncated: files.length > 200 } };
         }
         case "read_file": {
