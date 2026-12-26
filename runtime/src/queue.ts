@@ -13,6 +13,8 @@ export const agentQueue = new Queue(AGENT_QUEUE_NAME, {
   defaultJobOptions: {
     attempts: 4,
     backoff: { type: "exponential", delay: 3000 },
+    removeOnComplete: { age: 3600, count: 500 },
+    removeOnFail: { age: 86400, count: 500 },
   },
 });
 

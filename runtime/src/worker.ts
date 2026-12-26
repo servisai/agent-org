@@ -1,7 +1,7 @@
 import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import { App } from "@slack/bolt";
-import { Job, Worker } from "bullmq";
+import { Job, UnrecoverableError, Worker } from "bullmq";
 import { buildDailyReport } from "./board.js";
 import {
   loadDepartmentContext,
@@ -19,6 +19,7 @@ import {
   listBoardItems,
   listEnvironments,
   recordTokenUsage,
+  resetTaskAttempt,
   upsertTask,
 } from "./db.js";
 import { commitDevSandboxToPr, DeploySpec, runDeploy } from "./deploy.js";
@@ -135,9 +136,15 @@ async function generateText(params: {
   prompt: string;
   json?: boolean;
   taskId?: string;
+  channelId?: string;
   department: string;
 }): Promise<string> {
-  await assertWithinDailyBudget(params.department, params.model);
+  await assertWithinDailyBudget({
+    department: params.department,
+    model: params.model,
+    channelId: params.channelId,
+    taskId: params.taskId,
+  });
   if (params.model.startsWith("ollama:")) {
     const ollamaModel = params.model.slice("ollama:".length);
     try {
@@ -196,16 +203,23 @@ function getDeptBudget(department: string): number | undefined {
   return departments.get(department)?.daily_budget_usd;
 }
 
-async function assertWithinDailyBudget(department: string, model: string): Promise<void> {
-  if (model.startsWith("ollama:")) return;
-  const budget = getDeptBudget(department);
-  if (!budget) return;
-  const [summary] = await getDailyTokenSummary(department);
+async function assertWithinDailyBudget(params: {
+  department: string;
+  model: string;
+  channelId?: string;
+  taskId?: string;
+}): Promise<void> {
+  if (params.model.startsWith("ollama:")) return;
+  const budget = getDeptBudget(params.department);
+  if (budget === undefined) return;
+  const [summary] = await getDailyTokenSummary(params.department);
   const spent = summary ? Number(summary.cost_usd) : 0;
   if (spent >= budget) {
-    throw new Error(
-      `Daily budget exhausted for ${department}: spent $${spent.toFixed(4)} >= limit $${budget.toFixed(2)}`
-    );
+    const msg = `:no_entry: Daily budget ($${budget.toFixed(2)}) reached for *${params.department}* (spent $${spent.toFixed(4)}). Request blocked.`;
+    if (params.channelId && params.taskId) {
+      await postThread(params.channelId, params.taskId, msg).catch(() => {});
+    }
+    throw new UnrecoverableError(msg);
   }
 }
 
@@ -492,9 +506,10 @@ async function finalizeTask(params: {
       const parsed = JSON.parse(sandboxMatch[1].trim()) as SandboxSpec;
       if (parsed.command) {
         sandboxSpec = parsed;
+        const netLabel = parsed.allowNetwork === true ? "network: on" : "network: off";
         slackText =
           slackText.replace(sandboxMatch[0], "").trim() +
-          `\n\n:gear: *Proposed Sandbox Command* (\`${parsed.image ?? "node:22-alpine"}\`): \`${parsed.command}\``;
+          `\n\n:gear: *Proposed Sandbox Command* (\`${parsed.image ?? "node:22-alpine"}\` · \`${netLabel}\`): \`${parsed.command}\``;
       }
     } catch (err) {
       slackText += `\n\n:warning: *Malformed \`sandbox-exec\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
@@ -596,12 +611,13 @@ async function finalizeTask(params: {
         actionCategory: "sandbox_exec",
         payload: { department: params.dept.name, spec: sandboxSpec },
       });
+      const netLabel = sandboxSpec.allowNetwork === true ? "network: on" : "network: off";
       await postApprovalPrompt({
         channelId: params.channelId,
         threadTs: params.taskId,
         gateId,
         category: "sandbox_exec",
-        preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``,
+        preview: `Run in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\` · \`${netLabel}\`): \`${sandboxSpec.command}\``,
       });
     }
   }
@@ -856,11 +872,17 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
     const rootChannelId = sourceTask?.root_channel_id ?? payload.channelId;
 
     const dispatched: string[] = [];
-    for (const h of handoffs) {
+    for (let idx = 0; idx < handoffs.length; idx++) {
+      const h = handoffs[idx];
       const targetDept = departments.get(h.department);
       if (!targetDept) continue;
       const targetChannelId = await resolveSlackChannelId(slack, targetDept.channel);
       if (!targetChannelId) continue;
+
+      // Dedupe before posting to Slack so BullMQ retries never duplicate messages or tasks
+      const dedupeKey = `handoff-sent:${payload.gateId}:${idx}`;
+      const claimed = await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX");
+      if (!claimed) continue;
 
       const safeSourceTaskId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
       const sourceWorkspaceHint =
@@ -896,7 +918,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
           requestedBy: `handoff:${payload.department}`,
         },
-        { jobId: `handoff-${payload.gateId}-${h.department}-${h.title.slice(0, 24).replace(/[^a-zA-Z0-9_-]/g, "")}` }
+        { jobId: `handoff-${payload.gateId}-${idx}` }
       );
       dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);
     }
@@ -976,6 +998,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           { jobId: `sandbox-retry-${payload.taskId}-${attempts}` }
         );
       } else {
+        await resetTaskAttempt(payload.taskId);
         await getTicketProvider(dept).updateStatus({
           department: payload.department,
           taskId: payload.taskId,
@@ -1045,7 +1068,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
                 userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
                 requestedBy: "system:qa-passed",
               },
-              { jobId: `qa-passed-${payload.taskId}` }
+              { jobId: `qa-passed-${payload.taskId}-${Date.now()}` }
             );
           }
         }

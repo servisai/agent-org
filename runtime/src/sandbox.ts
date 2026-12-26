@@ -79,9 +79,8 @@ export function runInDockerSandbox(params: {
     "-"
   );
 
-  // Default to --network=none unless allowNetwork is explicitly requested (or npm/pip install is used)
-  const needsInstall = /\b(npm\s+install|pip\s+install|apk\s+add)\b/i.test(params.spec.command);
-  const networkMode = params.spec.allowNetwork || needsInstall ? "bridge" : "none";
+  // Require explicit allowNetwork: true in the spec (never trust command-string regex)
+  const networkMode = params.spec.allowNetwork === true ? "bridge" : "none";
 
   return new Promise((resolve) => {
     const child = spawn(
@@ -92,7 +91,13 @@ export function runInDockerSandbox(params: {
         "--name",
         containerName,
         `--network=${networkMode}`,
+        "--security-opt=no-new-privileges",
         "--cap-drop=ALL",
+        "--cap-add=CHOWN",
+        "--cap-add=DAC_OVERRIDE",
+        "--cap-add=FOWNER",
+        "--cap-add=SETUID",
+        "--cap-add=SETGID",
         "--pids-limit=128",
         "--memory=512m",
         "--cpus=1",

@@ -31,6 +31,13 @@ export async function incrementTaskAttempt(taskId: string): Promise<number> {
   return res.rows[0]?.attempt_count ?? 1;
 }
 
+export async function resetTaskAttempt(taskId: string): Promise<void> {
+  await db.query(
+    `UPDATE tasks SET attempt_count = 0, updated_at = NOW() WHERE task_id = $1`,
+    [taskId]
+  );
+}
+
 export async function upsertTask(params: {
   taskId: string;
   department: string;

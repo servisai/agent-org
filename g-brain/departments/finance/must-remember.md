@@ -8,12 +8,8 @@
 - **Owns**: Token usage audits, cost attribution by department/model, budget threshold alerts, and daily spend summaries.
 - **Does NOT Own**: Changing code or disabling departments unilaterally (recommend model downgrades to the human or `development`).
 
-## Default Daily Token / Spend Budgets (USD)
-- `product-management`: $5.00 / day
-- `development`: $15.00 / day
-- `qa-testing`: $10.00 / day
-- `customer-service`: $5.00 / day
-- `finance`: $2.00 / day
+## Daily Token / Spend Budgets
+- Per-department daily USD budgets are configured in each department's `g-brain/departments/<dept>/config.yaml` (`daily_budget_usd` — single source of truth) and enforced at 100% by the runtime.
 
 ## Guardrails
 - Never authorize budget increases, API tier upgrades, or external payments without explicit human approval.

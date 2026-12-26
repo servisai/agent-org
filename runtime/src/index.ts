@@ -2,7 +2,7 @@ import { App } from "@slack/bolt";
 import { startArtifactsServer } from "./artifactsServer.js";
 import { syncBoardMarkdown } from "./board.js";
 import { ENV, loadDepartments } from "./config.js";
-import { resolveApprovalGate, updateBoardItemStatus, upsertTask } from "./db.js";
+import { resolveApprovalGate, resetTaskAttempt, updateBoardItemStatus, upsertTask } from "./db.js";
 import { agentQueue } from "./queue.js";
 
 const departments = loadDepartments();
@@ -52,6 +52,7 @@ app.message(async ({ message, say }) => {
     status: "queued",
     summary: message.text.slice(0, 200),
   });
+  await resetTaskAttempt(taskId);
 
   await agentQueue.add("lead-task", {
     kind: "lead-task",
