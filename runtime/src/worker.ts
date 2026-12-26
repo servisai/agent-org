@@ -1651,7 +1651,7 @@ worker.on("failed", async (job, err) => {
         await postThread(
           job.data.channelId,
           job.data.taskId,
-          `:x: Task failed after ${job.attemptsMade} attempt(s): ${redactSecrets(err.message).slice(0, 300)}`
+          `:x: Task failed after ${job.attemptsMade} attempt(s): ${redactSecrets(err.message).slice(0, 2000)}`
         ).catch(() => {});
       }
     }

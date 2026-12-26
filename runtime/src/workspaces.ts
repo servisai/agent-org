@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { UnrecoverableError } from "bullmq";
 import { ROOT_DIR } from "./config.js";
+import { readServices, SERVICES_FILE } from "./services.js";
 
 /**
  * Workspace contract shared by the sandbox runner and the Dev/QA coding loop.
@@ -338,8 +339,32 @@ export function runnerFailedToLoad(output: string): boolean {
   return /Cannot find module '[^']+'/.test(output) && /requireStack: \[\]/.test(output);
 }
 
+/** The declared services must match the code: the runtime only provides what is declared. */
+function serviceProblems(dir: string): string[] {
+  let declared: boolean;
+  try {
+    declared = readServices(dir).includes("postgres");
+  } catch (err) {
+    return [err instanceof Error ? err.message : String(err)];
+  }
+  const used = walkFiles(dir, dir).some(
+    (rel) =>
+      /\.(?:[cm]?[jt]sx?|py|rb|go|java|kt|cs|php|sh|ya?ml|toml|prisma)$|(?:^|\/)(?:package\.json|Dockerfile)$/i.test(rel) &&
+      fs.readFileSync(path.join(dir, rel), "utf-8").includes("DATABASE_URL")
+  );
+  if (used && !declared) {
+    return [`the code reads DATABASE_URL, but no database is declared: add ${SERVICES_FILE} with {"services": ["postgres"]}`];
+  }
+  if (declared && !used) return [`${SERVICES_FILE} declares postgres, but no code connects to DATABASE_URL`];
+  return [];
+}
+
 /** What stops a workspace from being deployed by deploy.ts (empty = deployable). */
 export function deployabilityProblems(dir: string): string[] {
+  return [...startProblems(dir), ...serviceProblems(dir)];
+}
+
+function startProblems(dir: string): string[] {
   if (["Dockerfile", "docker-compose.yml"].some((f) => fs.existsSync(path.join(dir, f)))) return [];
   const pkgFile = path.join(dir, "package.json");
   if (!fs.existsSync(pkgFile)) {

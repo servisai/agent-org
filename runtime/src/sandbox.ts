@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { QA_BROWSER_IMAGE } from "./qaBrowser.js";
+import { SANDBOX_DATABASE_URL, ServiceName, startSandboxPostgres } from "./services.js";
 import {
   copyWorkspace,
   resolveInside,
@@ -29,6 +30,8 @@ export interface SandboxSpec {
   workdir?: string;
   /** Mount <workspace>/app read-only so the code under test cannot be modified (QA). */
   readOnlyApp?: boolean;
+  /** Services the build declares (services.ts). Each command gets fresh, empty ones. */
+  services?: ServiceName[];
 }
 
 export interface SandboxResult {
@@ -79,6 +82,8 @@ export class OutputCollector {
 export function buildDockerArgs(p: {
   containerName: string;
   networkMode: "none" | "bridge";
+  /** Container of the sandbox database; its offline network is shared instead of networkMode. */
+  databaseContainer?: string;
   workspaceDir: string;
   image: string;
   command: string;
@@ -98,7 +103,8 @@ export function buildDockerArgs(p: {
     "--rm",
     "--name",
     p.containerName,
-    `--network=${p.networkMode}`,
+    `--network=${p.databaseContainer ? `container:${p.databaseContainer}` : p.networkMode}`,
+    ...(p.databaseContainer ? ["-e", `DATABASE_URL=${SANDBOX_DATABASE_URL}`] : []),
     "--security-opt=no-new-privileges",
     "--cap-drop=ALL",
     "--cap-add=CHOWN",
@@ -157,9 +163,16 @@ export async function runInDockerSandbox(params: {
   const readOnlyApp =
     params.spec.readOnlyApp === true && fs.existsSync(path.join(workspaceDir, "app"));
 
+  // A run with network access only installs packages, so it never gets the database.
+  const database =
+    networkMode === "none" && params.spec.services?.includes("postgres")
+      ? { name: `${containerName}-db`, ...(await startSandboxPostgres(`${containerName}-db`)) }
+      : null;
+
   const args = buildDockerArgs({
     containerName,
     networkMode,
+    databaseContainer: database?.name,
     workspaceDir,
     image,
     command: params.spec.command,
@@ -167,7 +180,7 @@ export async function runInDockerSandbox(params: {
     readOnlyApp,
   });
 
-  return new Promise((resolve) => {
+  const run = new Promise<SandboxResult>((resolve) => {
     const child = spawn("docker", args, { stdio: ["ignore", "pipe", "pipe"] });
 
     const out = new OutputCollector();
@@ -215,4 +228,5 @@ export async function runInDockerSandbox(params: {
       });
     });
   });
+  return run.finally(() => database?.stop());
 }

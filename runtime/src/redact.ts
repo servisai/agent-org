@@ -6,5 +6,5 @@ export function redactSecrets(text: string, secrets: string[] = [ENV.gitToken]):
   for (const s of secrets) if (s) out = out.split(s).join("[redacted]");
   return out
     .replace(/\b(Basic|Bearer)\s+[A-Za-z0-9+/=_.-]{8,}/gi, "$1 [redacted]")
-    .replace(/(https?:\/\/)[^@/\s]+@/gi, "$1[redacted]@");
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^@/\s]+@/gi, "$1[redacted]@");
 }

@@ -3,8 +3,8 @@
 const { startApp } = require("./index.js");
 
 startApp()
-  .then((app) => {
-    app.stop();
+  .then(async (app) => {
+    await app.stop();
     return { started: true, html: /text\/html/i.test(app.contentType) && app.status < 400 };
   })
   .catch((err) => ({ started: false, html: false, error: String(err.message).slice(0, 1500) }))

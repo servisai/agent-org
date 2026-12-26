@@ -4,9 +4,10 @@ import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { ENV, getHostLanIp, GitProviderName, ROOT_DIR } from "./config.js";
-import { RESERVED_DIR, resolveSourceWorkspace } from "./workspaces.js";
+import { RESERVED_DIR, resolveSourceWorkspace, walkFiles } from "./workspaces.js";
 import { EnvironmentRecord, listEnvironments, upsertEnvironment } from "./db.js";
 import { redactSecrets } from "./redact.js";
+import { composeFor, ensureDatabaseEnvFile, readServices } from "./services.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -165,6 +166,49 @@ async function ensureGithubRepo(appName: string): Promise<string | undefined> {
   return created.clone_url;
 }
 
+const DEPLOY_TIMEOUT_MS = 10 * 60_000;
+
+/**
+ * Remove files an earlier deployment shipped that the new build no longer has. A leftover migration,
+ * for example, would still run. Files the deployment itself created are not touched.
+ */
+export function removeStaleFiles(sourceDir: string, deployDir: string, listFile: string): void {
+  const shipped = walkFiles(sourceDir, sourceDir);
+  if (fs.existsSync(listFile)) {
+    const keep = new Set(shipped);
+    for (const rel of JSON.parse(fs.readFileSync(listFile, "utf-8")) as string[]) {
+      if (!keep.has(rel)) fs.rmSync(path.join(deployDir, rel), { force: true });
+    }
+  }
+  fs.writeFileSync(listFile, JSON.stringify(shipped), "utf-8");
+}
+
+/** "Started" is not "working": a failing migration, for example, only shows after the start. */
+export async function waitUntilAnswering(p: {
+  port: number;
+  projectName: string;
+  deployDir: string;
+  timeoutMs?: number;
+}): Promise<void> {
+  const deadline = Date.now() + (p.timeoutMs ?? 60_000);
+  while (Date.now() < deadline) {
+    try {
+      await fetch(`http://127.0.0.1:${p.port}`, { signal: AbortSignal.timeout(3000), redirect: "manual" });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  const logs = await execFileAsync("docker-compose", ["-p", p.projectName, "logs", "--no-color", "--tail", "30", "app"], {
+    cwd: p.deployDir,
+    timeout: 30_000,
+  }).then(
+    (r) => r.stdout,
+    () => "(no logs)"
+  );
+  throw new Error(redactSecrets(`\`${p.projectName}\` was started but does not answer on port ${p.port}. App log:\n${logs.slice(-1500)}`));
+}
+
 /** Greenfield: run persistent docker compose stack (uat-<app> or prod-<app>). */
 async function deployGreenfield(params: {
   appName: string;
@@ -181,6 +225,7 @@ async function deployGreenfield(params: {
 
   // Copy from dev sandbox workspace if present, then overlay any provided files
   if (fs.existsSync(sourceDir)) {
+    removeStaleFiles(sourceDir, deployDir, path.resolve(deployDir, "..", `${params.env}.files.json`));
     // Never ship runtime bookkeeping (.factory/verify.json) or git metadata
     fs.cpSync(sourceDir, deployDir, {
       recursive: true,
@@ -203,11 +248,16 @@ async function deployGreenfield(params: {
     );
   }
 
-  if (isGeneratedOrMissing(composeFile)) {
+  const generatedCompose = isGeneratedOrMissing(composeFile);
+  if (generatedCompose) {
     if (fs.existsSync(dockerfile)) {
+      const services = readServices(deployDir);
+      // Next to the build folder, so the password is not copied into the app's image
+      const envFile = path.resolve(deployDir, "..", `${params.env}.env`);
+      if (services.includes("postgres")) ensureDatabaseEnvFile(envFile);
       fs.writeFileSync(
         composeFile,
-        `${GENERATED_MARK}\nservices:\n  app:\n    build: .\n    ports:\n      - "${params.port}:${params.port}"\n    environment:\n      - PORT=${params.port}\n      - DATABASE_URL=${ENV.databaseUrl.replace("localhost", "host.docker.internal")}\n    restart: unless-stopped\n`,
+        `${GENERATED_MARK}\n${composeFor({ port: params.port, services, envFile: `../${path.basename(envFile)}` })}`,
         "utf-8"
       );
     } else {
@@ -220,8 +270,11 @@ async function deployGreenfield(params: {
   const projectName = `${params.env}-${params.appName}`;
   await execFileAsync("docker-compose", ["-p", projectName, "up", "-d", "--build"], {
     cwd: deployDir,
-    timeout: 120_000,
+    timeout: DEPLOY_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
   });
+  // An app with its own compose file may use other ports, so only generated stacks can be checked
+  if (generatedCompose) await waitUntilAnswering({ port: params.port, projectName, deployDir });
 
   const url = `http://${getHostLanIp()}:${params.port}`;
 

@@ -19,6 +19,7 @@ import {
 } from "./acceptance.js";
 import { GenerateParams, generateWithRetry } from "./llm.js";
 import { billedTokens, TokenUsage } from "./pricing.js";
+import { readServices, SERVICES_FILE } from "./services.js";
 import { runInDockerSandbox, SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
@@ -197,6 +198,11 @@ You work in a private workspace through tools. Never paste source code into chat
 4. Call finish only after the latest run exited 0 with tests executed and no file changed since. The runtime records that exact run, and QA replays it on a clean copy of this tree.
 5. The build must be deployable. The runtime starts it with \`npm start\` in a container and sets the PORT environment variable. So the workspace root needs a package.json with a \`start\` script, even without dependencies (or a Dockerfile for other stacks), and the app must listen on \`process.env.PORT\` on all interfaces, not only localhost. Do not write docker-compose.yml: the runtime generates it and picks the port.
 Your turns are limited: when you need several files, request them all in one turn with parallel read_file calls.
+6. Data that must outlive the process belongs in a database, never in memory or files: files are lost with every deployment. When the task needs stored data, use PostgreSQL:
+   - Declare it with ${SERVICES_FILE} in the workspace root: {"services": ["postgres"]}. The runtime then sets DATABASE_URL (PostgreSQL 16, database owner) in the sandbox, in QA and in the deployment. Do not install or mock a database, and do not hard-code or default the address.
+   - Use the \`pg\` package with parameterised queries, transactions for changes that belong together, and constraints (NOT NULL, UNIQUE, CHECK, foreign keys) in the schema. ORMs that download an engine cannot be installed.
+   - The database starts empty in each run_sandbox call and keeps its data between deployments. So put the schema in numbered files such as migrations/001_init.sql, and apply the missing ones in \`npm start\`, before listening: each in a transaction, recorded in a table, under an advisory lock. Never edit a migration that has been released, and never drop user data; add a new one.
+   - Test against the real database. Test files run in parallel on one database, so give each its own schema or run them with \`node --test --test-concurrency=1\`.
 You cannot create or edit .factory/, node_modules/ or .git/.`;
 
 const QA_PROTOCOL = `## TOOL PROTOCOL (QA)
@@ -238,6 +244,22 @@ const DEV_CHECKLIST_PROTOCOL = `
 
 ## ACCEPTANCE CHECKS
 The task ends with the full specification and numbered checks (AC-1, AC-2, ...) taken from it. QA tests every check on the running app, in a browser for the ones marked [screen], so build to all of them and look through the list once more before you finish. Do not add features the specification does not ask for.`;
+
+const QA_DATABASE_PROTOCOL = `
+
+## DATABASE
+This build uses PostgreSQL. Each run_sandbox call has a real, initially empty server; DATABASE_URL points to it. In tests with \`qa-browser\`, every openApp(t) gets its own empty database, so tests cannot disturb each other:
+\`\`\`js
+const { page, url, db, restart } = await openApp(t);
+await page.click("#save");
+const { rows } = await db.query("SELECT title FROM items WHERE title = $1", ["A"]); // what was really stored
+await restart();     // stops the app and starts it again on the same database and address
+await page.reload(); // the data must still be there
+const second = await page.context().browser().newPage(); // a second user of the same app
+await second.goto(url);
+\`\`\`
+Without a user interface use startApp() from "qa-browser" in the same way: it returns { url, db, restart, stop }; call \`await stop()\` at the end.
+Check through the app that data survives a restart, that invalid input is rejected and not stored, and that a failed change leaves nothing half done. Use db only to look at what is stored or to prepare data; the table names are in the build's migrations.`;
 
 /** QA must see the interface, and the browser for that is not available. */
 export class BrowserUnavailableError extends UnrecoverableError {
@@ -528,6 +550,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
         image: devVerification.image,
         workdir: devVerification.workdir || undefined,
         allowNetwork: false,
+        services: readServices(baselineDir),
       },
     });
     const baseTests = countTestsExecuted(base.fullOutput);
@@ -575,7 +598,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     const res = await runSandbox({
       department: params.department,
       taskId: params.taskId,
-      spec: { command: "node /node_modules/qa-browser/probe.js", image: browserImage, allowNetwork: false, readOnlyApp: true },
+      spec: { command: "node /node_modules/qa-browser/probe.js", image: browserImage, allowNetwork: false, readOnlyApp: true, services: readServices(appDir) },
     });
     const line = res.fullOutput.match(/^QA_PROBE (\{.*\})$/m)?.[1];
     const probe = line
@@ -586,7 +609,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     if (!probe.started && hasUi) {
       notes.push("The app did not start in the QA sandbox, so its interface was not checked in a browser.");
       browserLine =
-        `\n\n## The app does not start\nThe runtime ran \`npm start\` on this build with only PORT set and it did not come up:\n${probe.error ?? ""}\n` +
+        `\n\n## The app does not start\nThe runtime ran \`npm start\` on this build with only PORT (and DATABASE_URL, if it declares a database) set and it did not come up:\n${probe.error ?? ""}\n` +
         `If the build is at fault, that is a defect: show it with a failing test (openApp(t) from "qa-browser" starts the app the same way). If it only needs a service this offline sandbox lacks, list the affected checks as untested.`;
     }
   }
@@ -611,7 +634,9 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   // ---- Conversation ---------------------------------------------------------------------
   const tools = toolsFor(params.department, allowInstall);
   const protocol = isQa
-    ? QA_PROTOCOL + (checklist ? QA_CHECKLIST_PROTOCOL : "") + browserLine
+    ? QA_PROTOCOL + (checklist ? QA_CHECKLIST_PROTOCOL : "") +
+      browserLine +
+      (browserImage && readServices(appDir).includes("postgres") ? QA_DATABASE_PROTOCOL : "")
     : DEV_PROTOCOL + (checklist ? DEV_CHECKLIST_PROTOCOL : "");
   const earlierAttempts = readAttempts(workspaceDir);
   const specSection = spec
@@ -764,6 +789,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
               workdir: workdir && workdir !== "." ? workdir : undefined,
               allowNetwork: false,
               readOnlyApp: isQa,
+              services: readServices(isQa ? appDir : workspaceDir),
             },
           });
           const tests = countTestsExecuted(res.fullOutput);
