@@ -1,25 +1,13 @@
-import { App } from "@slack/bolt";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import cron from "node-cron";
-import { ENV, loadDepartments } from "./config.js";
+import { loadDepartments } from "./config.js";
 import { agentQueue, DailyReportPayload } from "./queue.js";
 
 const departments = loadDepartments();
-const slack = new App({
-  token: ENV.slackBotToken,
-  signingSecret: ENV.slackSigningSecret || "scheduler-unused",
-}).client;
-
-async function resolveChannelId(channelName: string): Promise<string | null> {
-  const clean = channelName.replace(/^#/, "");
-  const list = await slack.conversations.list({
-    types: "public_channel,private_channel",
-    limit: 200,
-  });
-  const found = list.channels?.find((c) => c.name === clean);
-  return found?.id ?? null;
-}
 
 export function startScheduler(): void {
+  const timezone = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
   for (const [name, dept] of departments.entries()) {
     for (const job of dept.schedule ?? []) {
       if (!cron.validate(job.cron)) {
@@ -27,22 +15,26 @@ export function startScheduler(): void {
         continue;
       }
 
-      cron.schedule(job.cron, async () => {
-        console.log(`Triggering scheduled job ${name}/${job.name}`);
-        await agentQueue.add(`cron:${name}:${job.name}`, {
-          kind: "daily-report",
-          department: name,
-          channelName: dept.channel,
-        } satisfies DailyReportPayload);
-      });
+      cron.schedule(
+        job.cron,
+        async () => {
+          console.log(`Triggering scheduled job ${name}/${job.name}`);
+          await agentQueue.add(`cron:${name}:${job.name}`, {
+            kind: "daily-report",
+            department: name,
+            channelName: dept.channel,
+          } satisfies DailyReportPayload);
+        },
+        { timezone }
+      );
 
-      console.log(`Scheduled ${name}/${job.name} (${job.cron}) -> ${dept.channel}`);
+      console.log(`Scheduled ${name}/${job.name} (${job.cron}, tz=${timezone}) -> ${dept.channel}`);
     }
   }
 }
 
-export { resolveChannelId };
-
-if (import.meta.url === `file://${process.argv[1]}`) {
+const currentFile = path.resolve(fileURLToPath(import.meta.url));
+const entryFile = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (currentFile === entryFile) {
   startScheduler();
 }

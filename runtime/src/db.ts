@@ -226,9 +226,9 @@ export async function getDailyTokenSummary(department?: string): Promise<
     cost_usd: string;
   }>
 > {
-  const where = department
-    ? "WHERE department = $1 AND created_at >= CURRENT_DATE"
-    : "WHERE created_at >= CURRENT_DATE";
+  const tz = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const params: string[] = [tz];
+  const deptFilter = department ? (params.push(department), `AND department = $2`) : "";
   const res = await db.query<{
     department: string;
     input_tokens: string;
@@ -242,11 +242,12 @@ export async function getDailyTokenSummary(department?: string): Promise<
       COALESCE(SUM(output_tokens), 0)::text AS output_tokens,
       COALESCE(SUM(estimated_cost_usd), 0)::numeric(10,4)::text AS cost_usd
     FROM token_usage
-    ${where}
+    WHERE created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1)
+    ${deptFilter}
     GROUP BY department
     ORDER BY department
     `,
-    department ? [department] : []
+    params
   );
   return res.rows;
 }
@@ -261,6 +262,7 @@ export async function getOrgCostBreakdown(): Promise<
     month_cost_usd: string;
   }>
 > {
+  const tz = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const res = await db.query<{
     department: string;
     model: string;
@@ -268,18 +270,21 @@ export async function getOrgCostBreakdown(): Promise<
     today_cost_usd: string;
     month_tokens: string;
     month_cost_usd: string;
-  }>(`
+  }>(
+    `
     SELECT
       department,
       model,
-      COALESCE(SUM(CASE WHEN created_at >= CURRENT_DATE THEN input_tokens + output_tokens ELSE 0 END), 0)::text AS today_tokens,
-      COALESCE(SUM(CASE WHEN created_at >= CURRENT_DATE THEN estimated_cost_usd ELSE 0 END), 0)::numeric(10,4)::text AS today_cost_usd,
-      COALESCE(SUM(CASE WHEN created_at >= DATE_TRUNC('month', CURRENT_DATE) THEN input_tokens + output_tokens ELSE 0 END), 0)::text AS month_tokens,
-      COALESCE(SUM(CASE WHEN created_at >= DATE_TRUNC('month', CURRENT_DATE) THEN estimated_cost_usd ELSE 0 END), 0)::numeric(10,4)::text AS month_cost_usd
+      COALESCE(SUM(CASE WHEN created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1) THEN input_tokens + output_tokens ELSE 0 END), 0)::text AS today_tokens,
+      COALESCE(SUM(CASE WHEN created_at >= (DATE_TRUNC('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1) THEN estimated_cost_usd ELSE 0 END), 0)::numeric(10,4)::text AS today_cost_usd,
+      COALESCE(SUM(CASE WHEN created_at >= (DATE_TRUNC('month', NOW() AT TIME ZONE $1) AT TIME ZONE $1) THEN input_tokens + output_tokens ELSE 0 END), 0)::text AS month_tokens,
+      COALESCE(SUM(CASE WHEN created_at >= (DATE_TRUNC('month', NOW() AT TIME ZONE $1) AT TIME ZONE $1) THEN estimated_cost_usd ELSE 0 END), 0)::numeric(10,4)::text AS month_cost_usd
     FROM token_usage
     GROUP BY department, model
     ORDER BY department, model
-  `);
+  `,
+    [tz]
+  );
   return res.rows;
 }
 

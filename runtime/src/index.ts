@@ -94,15 +94,19 @@ app.action(/^gate_(approve|reject):(\d+)$/, async ({ action, ack, body, client }
   const deptName = String(resolved.payload.department ?? "customer-service");
 
   if (decision === "approved") {
-    await agentQueue.add("execute-approved-action", {
-      kind: "execute-approved-action",
-      taskId: resolved.task_id,
-      department: deptName,
-      channelId,
-      gateId,
-      actionCategory: resolved.action_category,
-      payload: resolved.payload,
-    });
+    await agentQueue.add(
+      "execute-approved-action",
+      {
+        kind: "execute-approved-action",
+        taskId: resolved.task_id,
+        department: deptName,
+        channelId,
+        gateId,
+        actionCategory: resolved.action_category,
+        payload: resolved.payload,
+      },
+      { jobId: `gate-${gateId}` }
+    );
   } else {
     await updateBoardItemStatus({ taskId: resolved.task_id, status: "in_progress" });
     await syncBoardMarkdown(deptName);

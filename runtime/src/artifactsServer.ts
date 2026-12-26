@@ -53,9 +53,9 @@ export function startArtifactsServer(): http.Server {
     fs.createReadStream(targetFile).pipe(res);
   });
 
-  server.listen(ENV.artifactsPort, "0.0.0.0", () => {
+  server.listen(ENV.artifactsPort, ENV.artifactsHost, () => {
     console.log(
-      `Artifacts HTTP server listening on 0.0.0.0:${ENV.artifactsPort} (LAN/staging URL: ${getArtifactsBaseUrl()})`
+      `Artifacts HTTP server listening on ${ENV.artifactsHost}:${ENV.artifactsPort} (LAN/staging URL: ${getArtifactsBaseUrl()})`
     );
   });
 

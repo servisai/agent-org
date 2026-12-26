@@ -19,6 +19,7 @@ export const ENV = {
   redisUrl: process.env.REDIS_URL ?? "redis://localhost:6379",
   embedderUrl: process.env.EMBEDDER_URL ?? "http://localhost:8100",
   ollamaUrl: process.env.OLLAMA_URL ?? "http://localhost:11434",
+  artifactsHost: process.env.ARTIFACTS_HOST ?? "0.0.0.0",
   artifactsPort: Number(process.env.ARTIFACTS_PORT ?? 3100),
   publicBaseUrl: process.env.PUBLIC_BASE_URL ?? "",
   geminiApiKey: process.env.GEMINI_API_KEY ?? "",

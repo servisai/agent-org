@@ -407,6 +407,7 @@ async function runCodeReviewLoop(params: {
     lastReview = await generateText({
       model: reviewer,
       taskId: params.taskId,
+      channelId: params.channelId,
       department: params.dept.name,
       prompt: `You are a senior independent code reviewer (${reviewer}). Review the following engineering deliverable concisely for bugs, security risks, missing error handling, and testability. End with an exact line: "Verdict: APPROVE" or "Verdict: REQUEST CHANGES".\n\n${currentOutput.slice(0, 6000)}`,
     });
@@ -431,6 +432,7 @@ async function runCodeReviewLoop(params: {
       const revised = await generateText({
         model: params.dept.model.lead,
         taskId: params.taskId,
+        channelId: params.channelId,
         department: params.dept.name,
         prompt: `Original task:\n${params.userText}\n\nYour previous deliverable:\n${currentOutput.slice(0, 6000)}\n\nCode review feedback (iteration ${iter}/${maxIterations}):\n${lastReview}\n\nFix all valid review issues and output the COMPLETE updated deliverable in clean Markdown (preserving any updated \`sandbox-exec\`, \`deploy-env\`, \`html\`, and \`handoffs\` blocks).`,
       });
@@ -728,6 +730,7 @@ async function handleLeadTask(payload: LeadTaskPayload) {
     (await generateText({
       model: dept.model.lead,
       taskId: payload.taskId,
+      channelId: payload.channelId,
       department: payload.department,
       prompt: `${systemPrompt}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered or built in a single step, respond directly in **clean Markdown** (do NOT wrap in JSON).\n- ONLY if it genuinely needs parallel workers, respond with ONLY valid JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}`,
     })) || "";
@@ -818,6 +821,7 @@ async function handleWorkerSubtask(payload: WorkerSubtaskPayload): Promise<strin
     (await generateText({
       model: dept.model.worker,
       taskId: payload.taskId,
+      channelId: payload.channelId,
       department: payload.department,
       prompt: `${systemPrompt}\n\n---\nSubtask: ${payload.subtaskTitle}\nInstructions: ${payload.subtaskPrompt}`,
     })) || "(no output)";
@@ -841,6 +845,7 @@ async function handleSynthesizeTask(job: Job<SynthesizePayload>) {
     (await generateText({
       model: dept.model.lead,
       taskId: payload.taskId,
+      channelId: payload.channelId,
       department: payload.department,
       prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final deliverable for the Slack thread. IMPORTANT: Preserve any valid \`\`\`sandbox-exec\`\`\`, \`\`\`deploy-env\`\`\`, \`\`\`html\`\`\`, and \`\`\`handoffs\`\`\` fenced JSON/HTML blocks from the worker outputs (do not drop them or paste raw source code outside \`sandbox-exec.files\`).`,
     })) || workerOutputs;
@@ -1187,12 +1192,23 @@ const worker = new Worker<AnyJobPayload>(
 worker.on("failed", async (job, err) => {
   console.error(`Job ${job?.id} (${job?.name}) failed:`, err);
   if (job?.data && "taskId" in job.data && "channelId" in job.data) {
-    await upsertTask({
-      taskId: job.data.taskId,
-      department: job.data.department,
-      channelId: job.data.channelId,
-      status: "failed",
-    }).catch(() => {});
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const isFinal = err instanceof UnrecoverableError || job.attemptsMade >= maxAttempts;
+    if (isFinal) {
+      await upsertTask({
+        taskId: job.data.taskId,
+        department: job.data.department,
+        channelId: job.data.channelId,
+        status: "failed",
+      }).catch(() => {});
+      if (job.data.channelId && !(err instanceof UnrecoverableError)) {
+        await postThread(
+          job.data.channelId,
+          job.data.taskId,
+          `:x: Task failed after ${job.attemptsMade} attempt(s): ${err.message.slice(0, 300)}`
+        ).catch(() => {});
+      }
+    }
   }
 });
 
