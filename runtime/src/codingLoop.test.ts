@@ -175,6 +175,45 @@ test("Dev: a failing run cannot finish", async () => {
   assert.match(lastError(seen), /last run exited 1/);
 });
 
+test("a declared database reaches every sandbox run: Dev, the baseline replay and QA", async () => {
+  const files = {
+    "package.json": '{"scripts":{"start":"node server.js"}}',
+    "server.js": "connect(process.env.DATABASE_URL)",
+    "factory.json": '{"services":["postgres"]}',
+  };
+  const seen = newSeen();
+  const devId = id("dev");
+  const dev = await runCodingLoop({
+    ...baseDev(devId),
+    requireDeployable: true,
+    generate: scripted(
+      [
+        Object.entries(files).map(([path, content]) => call("write_file", { path, content })),
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(dev.passed, true);
+  const qa = await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    generate: scripted(
+      [
+        [call("write_file", { path: "tests/a.test.js", content: "// t" })],
+        [call("run_sandbox", { command: "node --test" })],
+        [call("finish", { verdict: "pass", summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(qa.passed, true);
+  assert.equal(seen.specs.length, 3);
+  for (const s of seen.specs) assert.deepEqual(s.spec.services, ["postgres"]);
+});
+
 test("Dev: prose answers are nudged twice, then fail as no_finish (no silent pass)", async () => {
   const seen = newSeen();
   const res = await runCodingLoop({
@@ -851,43 +890,4 @@ test("a new attempt starts with what the earlier one did, and forgets it after a
   assert.match(prompts[1], /1\. write_file tests\/a\.test\.js/);
   assert.match(prompts[1], /\/\/ my acceptance test/);
   assert.doesNotMatch(prompts[2], /Earlier attempts/);
-});
-
-test("a declared database reaches every sandbox run: Dev, the baseline replay and QA", async () => {
-  const files = {
-    "package.json": '{"scripts":{"start":"node server.js"}}',
-    "server.js": "connect(process.env.DATABASE_URL)",
-    "factory.json": '{"services":["postgres"]}',
-  };
-  const seen = newSeen();
-  const devId = id("dev");
-  const dev = await runCodingLoop({
-    ...baseDev(devId),
-    requireDeployable: true,
-    generate: scripted(
-      [
-        Object.entries(files).map(([path, content]) => call("write_file", { path, content })),
-        [call("run_sandbox", { command: "node --test" })],
-        [call("finish", { summary: "x" })],
-      ],
-      seen
-    ),
-    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
-  });
-  assert.equal(dev.passed, true);
-  const qa = await runCodingLoop({
-    ...baseQa(id("qa"), devId),
-    generate: scripted(
-      [
-        [call("write_file", { path: "tests/a.test.js", content: "// t" })],
-        [call("run_sandbox", { command: "node --test" })],
-        [call("finish", { verdict: "pass", summary: "x" })],
-      ],
-      seen
-    ),
-    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
-  });
-  assert.equal(qa.passed, true);
-  assert.equal(seen.specs.length, 3);
-  for (const s of seen.specs) assert.deepEqual(s.spec.services, ["postgres"]);
 });
