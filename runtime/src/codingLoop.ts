@@ -2,6 +2,7 @@ import { FunctionDeclaration, Type } from "@google/genai";
 import fs from "node:fs";
 import path from "node:path";
 import { GenerateParams, generateWithRetry } from "./llm.js";
+import { billedTokens, TokenUsage } from "./pricing.js";
 import { runInDockerSandbox, SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
@@ -41,7 +42,7 @@ export interface Content {
 }
 export interface LoopResponse {
   parts: Part[];
-  usage?: { promptTokenCount?: number; candidatesTokenCount?: number };
+  usage?: TokenUsage;
   /** Why the model stopped; the only diagnostic when `parts` is empty. */
   finishReason?: string;
 }
@@ -202,7 +203,7 @@ export interface CodingLoopParams {
   /** Called before every model turn (budget check). May throw to abort. */
   beforeTurn?: (turn: number) => Promise<void>;
   /** Called after every model turn with token usage (cost accounting survives crashes). */
-  onUsage?: (usage: { promptTokenCount?: number; candidatesTokenCount?: number }) => Promise<void>;
+  onUsage?: (usage: TokenUsage) => Promise<void>;
   generate?: GenerateFn;
   runSandbox?: (p: {
     department: string;
@@ -630,8 +631,9 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     await params.beforeTurn?.(turn);
 
     const resp = await generate({ model: params.model, contents, tools });
-    totalIn += resp.usage?.promptTokenCount ?? 0;
-    totalOut += resp.usage?.candidatesTokenCount ?? 0;
+    const billed = billedTokens(resp.usage ?? {});
+    totalIn += billed.input;
+    totalOut += billed.output;
     await params.onUsage?.(resp.usage ?? {});
 
     if (resp.parts.length === 0) {
