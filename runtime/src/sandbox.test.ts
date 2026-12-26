@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { QA_BROWSER_IMAGE } from "./qaBrowser.js";
 import { buildDockerArgs, OutputCollector, runInDockerSandbox } from "./sandbox.js";
 import { WorkspaceNotFoundError } from "./workspaces.js";
 
@@ -77,4 +78,9 @@ test("runInDockerSandbox: staged files cannot escape or follow symlinks", async 
     }),
     /escapes/
   );
+});
+
+test("the QA browser image gets the memory and processes Chromium needs; the isolation stays", () => {
+  const a = buildDockerArgs({ ...base, image: QA_BROWSER_IMAGE, readOnlyApp: true });
+  for (const flag of ["--memory=1g", "--pids-limit=512", "--network=none", "--cap-drop=ALL"]) assert.ok(a.includes(flag));
 });

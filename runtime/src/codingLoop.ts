@@ -1,11 +1,25 @@
 import { FunctionDeclaration, Type } from "@google/genai";
+import { UnrecoverableError } from "bullmq";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  Checklist,
+  coverageProblems,
+  ensureChecklist,
+  loadSpec,
+  readBrowserEvidence,
+  readTestResults,
+  renderChecklist,
+  specForPrompt,
+  TestResults,
+  Untested,
+} from "./acceptance.js";
 import { GenerateParams, generateWithRetry } from "./llm.js";
 import { billedTokens, TokenUsage } from "./pricing.js";
 import { runInDockerSandbox, SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
+  collectSnapshot,
   copyWorkspace,
   countTestsExecuted,
   deployabilityProblems,
@@ -33,6 +47,8 @@ import {
  * Dev's passing run is recorded by the runtime (.factory/verify.json). QA's runtime replays that
  * exact command on a clean copy of the verified tree before the QA model does anything, mounts the
  * build read-only, lets QA write only under tests/, and re-hashes the build at the end.
+ * With a stored specification, Dev and QA work from the same numbered checks (acceptance.ts), and QA
+ * passes only when each check has a passing test, in a real browser for whatever a user sees.
  */
 
 type Part = Record<string, unknown>;
@@ -56,7 +72,7 @@ const defaultGenerate: GenerateFn = async ({ model, contents, tools }) => {
   const resp = await generateWithRetry({
     model,
     contents: contents as unknown as GenerateParams["contents"],
-    config: { tools: [{ functionDeclarations: tools }] },
+    config: tools.length ? { tools: [{ functionDeclarations: tools }] } : {},
   });
   return {
     parts: (resp.candidates?.[0]?.content?.parts ?? []) as Part[],
@@ -143,7 +159,20 @@ const finishQa: FunctionDeclaration = {
       summary: { type: Type.STRING, description: "Concise Markdown report mapped to the requirements" },
       defects: {
         type: Type.STRING,
-        description: "For 'fail': each defect with reproduction steps, expected vs actual",
+        description: "For 'fail': each defect with its check id, reproduction steps, expected vs actual",
+      },
+      untested: {
+        type: Type.ARRAY,
+        description:
+          "Acceptance checks you could not test, with the reason. Shown to the humans who approve the release. Only for checks that really cannot be tested here.",
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING, description: "Check id, e.g. AC-4" },
+            reason: { type: Type.STRING, description: "Why it cannot be tested" },
+          },
+          required: ["id", "reason"],
+        },
       },
     },
     required: ["verdict", "summary"],
@@ -175,6 +204,46 @@ The runtime has already replayed Dev's own verification on a clean copy; its res
 3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.
 Your turns are limited: read all the files you need in one turn with parallel read_file calls, and write your tests early.`;
 
+const QA_CHECKLIST_PROTOCOL = `
+
+## ACCEPTANCE CHECKS
+The task ends with numbered checks (AC-1, AC-2, ...) taken from the specification. The runtime reads your test output and decides:
+- Every check needs its own test with the id in the test name, e.g. test("AC-3 blank amount shows a warning", ...). Assert the exact result the check states, not what the code happens to do.
+- 'pass' needs a passing test for every check in one run, so run all your test files together.
+- 'fail' also needs a run that tests every check, so Development gets all defects at once. A failing test for a real mismatch is the right outcome: keep it.
+- run_sandbox reports which checks passed, failed or have no test yet.`;
+
+const QA_BROWSER_PROTOCOL = `
+
+## BROWSER
+The sandbox has Chromium. Checks marked [screen] must be tested on the running app, the way a user operates it:
+\`\`\`js
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { openApp } = require("qa-browser");
+
+test("AC-1 total updates while typing", async (t) => {
+  const { page, errors } = await openApp(t); // starts the build with npm start, opens it, closes it after the test
+  await page.fill("#amount", "10");
+  assert.equal(await page.locator("#total").textContent(), "$10.00");
+  assert.deepEqual(errors, []); // uncaught exceptions in the page
+});
+\`\`\`
+\`page\` is a normal Playwright page (click, fill, press, locator, setViewportSize, ...) and \`url\` is the app's address. Do not install or launch a browser yourself. Read the HTML for the right selectors, and check what is visible on the page instead of calling the app's functions.`;
+
+const DEV_CHECKLIST_PROTOCOL = `
+
+## ACCEPTANCE CHECKS
+The task ends with the full specification and numbered checks (AC-1, AC-2, ...) taken from it. QA tests every check on the running app, in a browser for the ones marked [screen], so build to all of them and look through the list once more before you finish. Do not add features the specification does not ask for.`;
+
+/** QA must see the interface, and the browser for that is not available. */
+export class BrowserUnavailableError extends UnrecoverableError {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserUnavailableError";
+  }
+}
+
 // --- Public types ----------------------------------------------------------------------------
 
 export type FailureKind =
@@ -195,6 +264,10 @@ export interface CodingLoopParams {
   sourceTaskId?: string | null;
   /** QA: workspace named in message text (untrusted; fallback only). */
   requestedSourceWorkspace?: string | null;
+  /** Development ticket whose stored specification applies (its own id for Dev, the source for QA). */
+  specTaskId?: string | null;
+  /** QA: returns the browser sandbox image, building it if needed. Without it nothing runs in a browser. */
+  browserImage?: () => Promise<string>;
   maxTurns?: number;
   /** Minimum tests a verifying run must execute (default env LOOP_MIN_TESTS or 1). */
   minTests?: number;
@@ -233,6 +306,8 @@ export interface CodingLoopResult {
   notes: string[];
   /** One line per model turn (tool calls and outcomes), for the logbook. */
   trace: string[];
+  /** The numbered checks Dev and QA worked from, when a specification is stored. */
+  checklist?: Checklist;
 }
 
 interface RunRecord {
@@ -246,6 +321,10 @@ interface RunRecord {
   loadFailed: boolean;
   stdout: string;
   stderr: string;
+  /** Acceptance checks named in this run's passing and failing tests. */
+  results: TestResults;
+  /** Acceptance checks whose test opened the app in the browser. */
+  browser: Set<string>;
 }
 
 const MAX_EMPTY_RESPONSES = 3;
@@ -258,6 +337,50 @@ const LOW_TURNS = 5;
 const LOAD_FAILED_HINT =
   "The test runner could not load its target, so no test ran. Pass test files or a quoted glob, e.g. `node --test \"tests/**/*.test.js\"`, not a directory.";
 const MAX_WRITE_BYTES = 200_000;
+const BROWSER_RUN_TIMEOUT_MS = 180_000;
+const EVIDENCE_FILE = `${RESERVED_DIR}/browser.jsonl`;
+const ATTEMPTS_FILE = `${RESERVED_DIR}/attempts.json`;
+const MAX_REMEMBERED_ATTEMPTS = 3;
+
+/** What a failed attempt leaves for the next one, which starts with an empty conversation. */
+interface AttemptNote {
+  outcome: string;
+  steps: string[];
+  checks?: string;
+  lastOutput: string;
+}
+
+function readAttempts(workspaceDir: string): AttemptNote[] {
+  try {
+    const notes = JSON.parse(fs.readFileSync(resolveInside(workspaceDir, ATTEMPTS_FILE), "utf-8")) as unknown;
+    return Array.isArray(notes) ? (notes as AttemptNote[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAttempts(workspaceDir: string, notes: AttemptNote[]): void {
+  const file = resolveInside(workspaceDir, ATTEMPTS_FILE);
+  if (notes.length === 0) return fs.rmSync(file, { force: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(notes.slice(-MAX_REMEMBERED_ATTEMPTS), null, 2), "utf-8");
+}
+
+/** Earlier attempts plus the files they left, so a new attempt continues instead of starting over. */
+function describeAttempts(notes: AttemptNote[], ownFilesDir: string): string {
+  if (notes.length === 0) return "";
+  const attempts = notes.map(
+    (n, i) =>
+      `### Attempt ${i + 1}\n${n.outcome}\n${n.checks ? `${n.checks}\n` : ""}Steps:\n${n.steps.join("\n")}` +
+      // Only the most recent output still describes the files below
+      (i === notes.length - 1 && n.lastOutput ? `\n\nOutput of its last run:\n${n.lastOutput}` : "")
+  );
+  const files = collectSnapshot(ownFilesDir, 30_000);
+  return (
+    `\n\n---\n## Earlier attempts at this task\nThey did not reach a verified result. Do not start over and do not repeat what failed: work out why it failed, keep what works, and continue from the files below.\n\n` +
+    `${attempts.join("\n\n")}\n\n## Files you already wrote\n${files || "(none)"}`
+  );
+}
 
 export function validateWritePath(rel: string, isQa: boolean): string {
   const norm = path.posix.normalize(String(rel).replace(/\\/g, "/")).replace(/^\.\//, "");
@@ -341,12 +464,19 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   const maxTurns = params.maxTurns ?? DEFAULT_MAX_TURNS;
   const notes: string[] = [];
   const trace: string[] = [];
+  let totalIn = 0;
+  let totalOut = 0;
 
   const workspaceDir = workspaceDirFor(params.department, params.taskId);
   fs.mkdirSync(workspaceDir, { recursive: true });
   const appDir = path.join(workspaceDir, "app");
 
   // ---- QA preflight: stage the verified build, then replay Dev's own verification ----------
+  const spec = loadSpec(params.specTaskId);
+  let checklist: Checklist | null = null;
+  let browserImage: string | null = null;
+  let browserRequired = false;
+  let browserLine = "";
   let devVerification: VerificationRecord | null = null;
   let baseline: CodingLoopResult["baseline"];
   let baselineLine = "";
@@ -415,30 +545,135 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     baselineLine =
       `\n\n## Runtime baseline (already done)\nThe runtime replayed Dev's verification \`${devVerification.command}\` on a clean copy: ` +
       `exit 0, ${baseTests} tests executed. Your job is independent acceptance testing against the requirements.`;
+
+    if (params.browserImage) await prepareBrowser(params.browserImage);
+  }
+
+  /** Get the browser image, then see whether the build starts and serves a web page. */
+  async function prepareBrowser(getImage: () => Promise<string>): Promise<void> {
+    const hasUi =
+      walkFiles(appDir, appDir).some((f) => /\.(html?|jsx|tsx|vue|svelte)$/i.test(f)) ||
+      /<!doctype html|<html[\s>]/i.test(collectSnapshot(appDir, 400_000));
+    try {
+      browserImage = await getImage();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (hasUi) {
+        throw new BrowserUnavailableError(
+          `this app has a user interface, and the browser QA needs to test it is not available. ${reason}`
+        );
+      }
+      notes.push(`No browser for this run: ${reason}`);
+      return;
+    }
+    const res = await runSandbox({
+      department: params.department,
+      taskId: params.taskId,
+      spec: { command: "node /node_modules/qa-browser/probe.js", image: browserImage, allowNetwork: false, readOnlyApp: true },
+    });
+    const line = res.fullOutput.match(/^QA_PROBE (\{.*\})$/m)?.[1];
+    const probe = line
+      ? (JSON.parse(line) as { started: boolean; html: boolean; error?: string })
+      : { started: false, html: false, error: res.fullOutput.slice(-1500) };
+    browserRequired = probe.started && (probe.html || hasUi);
+    if (browserRequired) browserLine = QA_BROWSER_PROTOCOL;
+    if (!probe.started && hasUi) {
+      notes.push("The app did not start in the QA sandbox, so its interface was not checked in a browser.");
+      browserLine =
+        `\n\n## The app does not start\nThe runtime ran \`npm start\` on this build with only PORT set and it did not come up:\n${probe.error ?? ""}\n` +
+        `If the build is at fault, that is a defect: show it with a failing test (openApp(t) from "qa-browser" starts the app the same way). If it only needs a service this offline sandbox lacks, list the affected checks as untested.`;
+    }
+  }
+
+  if (spec) {
+    checklist = await ensureChecklist({
+      devTaskId: String(params.specTaskId),
+      spec,
+      ask: async (prompt) => {
+        await params.beforeTurn?.(0);
+        const resp = await generate({
+          model: params.model,
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          tools: [],
+        });
+        const billed = billedTokens(resp.usage ?? {});
+        totalIn += billed.input;
+        totalOut += billed.output;
+        await params.onUsage?.(resp.usage ?? {});
+        return resp.parts.map((p) => (typeof p.text === "string" && !p.thought ? p.text : "")).join("");
+      },
+    });
+    if (checklist.fallback) notes.push("The specification could not be split into checks; one check per requirement is used.");
+    if (checklist.checks.length === 0) checklist = null;
   }
 
   // ---- Conversation ---------------------------------------------------------------------
   const tools = toolsFor(params.department, allowInstall);
+  const protocol = isQa
+    ? QA_PROTOCOL + (checklist ? QA_CHECKLIST_PROTOCOL : "") + browserLine
+    : DEV_PROTOCOL + (checklist ? DEV_CHECKLIST_PROTOCOL : "");
+  const earlierAttempts = readAttempts(workspaceDir);
+  const specSection = spec
+    ? `\n\n---\n## Full specification\nIt is the source of truth; summaries of it elsewhere may be incomplete.\n\n${specForPrompt(spec)}` +
+      (checklist ? `\n\n---\n## Acceptance checks\n${renderChecklist(checklist)}` : "")
+    : "";
   const contents: Content[] = [
     {
       role: "user",
       parts: [
         {
-          text: `${params.systemPrompt}\n\n---\n${isQa ? QA_PROTOCOL : DEV_PROTOCOL}${baselineLine}\n\n---\nTask:\n${params.userPrompt}`,
+          text: `${params.systemPrompt}\n\n---\n${protocol}${baselineLine}\n\n---\nTask:\n${params.userPrompt}${specSection}` +
+            describeAttempts(earlierAttempts, isQa ? path.join(workspaceDir, "tests") : workspaceDir),
         },
       ],
     },
   ];
 
-  let totalIn = 0;
-  let totalOut = 0;
   let turns = 0;
   let nudges = 0;
   let emptyResponses = 0;
   let dirty = false;
   let lastRun: RunRecord | null = null;
 
-  const finishResult = (over: Partial<CodingLoopResult>): CodingLoopResult =>
+  /** Every end of the loop comes through here: remember a failed attempt, forget them after a result. */
+  const finishResult = (over: Partial<CodingLoopResult>): CodingLoopResult => {
+    const res = buildResult(over);
+    const note: AttemptNote = {
+      outcome: `${res.failureKind ?? "unknown"}: ${res.summary.slice(0, 900)}`,
+      steps: trace.slice(-40),
+      checks: lastRun && checklist ? describeCoverage(lastRun) : undefined,
+      lastOutput: `${res.lastStdout}\n${res.lastStderr}`.trim().slice(-3000),
+    };
+    try {
+      writeAttempts(workspaceDir, res.passed || res.defect ? [] : [...earlierAttempts, note]);
+    } catch (err) {
+      notes.push(`Could not store what this attempt learned: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return res;
+  };
+
+  const describeCoverage = (run: RunRecord): string => {
+    const all = (checklist?.checks ?? []).map((c) => c.id);
+    const list = (ids: string[]) => ids.join(", ") || "none";
+    return (
+      `Checks in the last run: passed ${list(all.filter((id) => run.results.passed.has(id)))}; ` +
+      `failed ${list(all.filter((id) => run.results.failed.has(id)))}; ` +
+      `without a test ${list(all.filter((id) => !run.results.passed.has(id) && !run.results.failed.has(id)))}.`
+    );
+  };
+
+  const uncovered = (untested: Untested[] = []): string[] =>
+    isQa && checklist && lastRun
+      ? coverageProblems({
+          checks: checklist.checks,
+          results: lastRun.results,
+          browser: lastRun.browser,
+          browserRequired,
+          untested,
+        })
+      : [];
+
+  const buildResult = (over: Partial<CodingLoopResult>): CodingLoopResult =>
     emptyResult({
       lastExitCode: lastRun?.exitCode ?? 1,
       lastStdout: lastRun?.stdout ?? "",
@@ -450,6 +685,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       verification: devVerification ?? undefined,
       notes,
       trace,
+      checklist: checklist ?? undefined,
       ...over,
     });
 
@@ -515,12 +751,16 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           const command = String(args.command ?? "").trim();
           if (!command) return { result: { error: "command is required" } };
           const workdir = args.workdir ? String(args.workdir).trim() : "";
+          const requestedImage = args.image ? String(args.image) : undefined;
+          const useBrowser = browserImage !== null && (!requestedImage || requestedImage.startsWith("node:"));
+          clearBrowserEvidence();
           const res = await runSandbox({
             department: params.department,
             taskId: params.taskId,
+            ...(useBrowser ? { timeoutMs: BROWSER_RUN_TIMEOUT_MS } : {}),
             spec: {
               command,
-              image: args.image ? String(args.image) : undefined,
+              image: useBrowser ? (browserImage ?? undefined) : requestedImage,
               workdir: workdir && workdir !== "." ? workdir : undefined,
               allowNetwork: false,
               readOnlyApp: isQa,
@@ -539,6 +779,8 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
             loadFailed,
             stdout: res.stdout,
             stderr: res.stderr,
+            results: readTestResults(res.fullOutput),
+            browser: loadBrowserEvidence(),
           };
           dirty = false;
           return {
@@ -549,6 +791,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
               image: res.image,
               stdout: res.stdout.slice(0, 3000),
               stderr: res.stderr.slice(0, 2000),
+              ...(isQa && checklist && isRunner ? { acceptanceChecks: describeCoverage(lastRun) } : {}),
               ...(loadFailed ? { hint: LOAD_FAILED_HINT } : {}),
             },
           };
@@ -561,6 +804,45 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     } catch (err) {
       return { result: { error: err instanceof Error ? err.message : String(err) } };
     }
+  }
+
+  function clearBrowserEvidence(): void {
+    if (!isQa) return;
+    try {
+      // Created here so the folder belongs to the worker, not to root inside the container
+      fs.mkdirSync(resolveInside(workspaceDir, RESERVED_DIR), { recursive: true });
+      fs.rmSync(resolveInside(workspaceDir, EVIDENCE_FILE), { force: true });
+    } catch (err) {
+      notes.push(`Could not reset the browser log: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  function loadBrowserEvidence(): Set<string> {
+    if (!isQa) return new Set();
+    try {
+      return readBrowserEvidence(fs.readFileSync(resolveInside(workspaceDir, EVIDENCE_FILE), "utf-8"));
+    } catch {
+      return new Set(); // no test opened the browser
+    }
+  }
+
+  let refusedPartialFail = false;
+
+  /** For the people and the PM who read the verdict: what was tested, and what was not. */
+  function coverageReport(run: RunRecord, untested: Untested[]): string {
+    if (!checklist) return "";
+    const { checks } = checklist;
+    const passed = checks.filter((c) => run.results.passed.has(c.id)).length;
+    const inBrowser = checks.filter((c) => run.results.passed.has(c.id) && run.browser.has(c.id)).length;
+    const gaps = untested.filter((u) => !run.results.passed.has(u.id));
+    return (
+      `\n\n_Acceptance checks:_ ${passed} of ${checks.length} passed, ${inBrowser} of them in a browser.` +
+      (gaps.length
+        ? `\n:warning: *Not tested:*\n${gaps
+            .map((u) => `- ${u.id} ${checks.find((c) => c.id === u.id)?.text ?? ""} (${u.reason})`)
+            .join("\n")}`
+        : "")
+    );
   }
 
   function finishTool(args: Record<string, unknown>): ToolOutcome {
@@ -594,6 +876,9 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
 
     // QA
     const verdict = String(args.verdict ?? "").toLowerCase();
+    const untested: Untested[] = (Array.isArray(args.untested) ? (args.untested as Array<Partial<Untested> | null>) : []).map(
+      (u) => ({ id: String(u?.id ?? "").trim().toUpperCase(), reason: String(u?.reason ?? "").trim() })
+    );
     if (verdict !== "pass" && verdict !== "fail") {
       return { result: { error: "verdict must be 'pass' or 'fail'" } };
     }
@@ -610,13 +895,27 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
         };
       }
       if (lastRun.loadFailed) return { result: { error: `This run is not evidence of a defect. ${LOAD_FAILED_HINT}` } };
+      // Fix rounds are limited, so ask once for the full picture. Do not insist: a build can be too
+      // broken to test everything.
+      const run = lastRun;
+      const untried = (checklist?.checks ?? []).filter(
+        (c) => !run.results.passed.has(c.id) && !run.results.failed.has(c.id) && !untested.some((u) => u.id === c.id)
+      );
+      if (untried.length > 0 && !refusedPartialFail) {
+        refusedPartialFail = true;
+        return {
+          result: {
+            error: `Development should get all defects at once, and ${untried.map((c) => c.id).join(", ")} have no test yet. Test them too, then finish. If the defects make that impossible, call finish again.`,
+          },
+        };
+      }
       return {
         result: { ok: true },
         done: finishResult({
           passed: false,
           defect: true,
           failureKind: "defects_found",
-          summary: `${summary}\n\n## Defects\n${defects}`,
+          summary: `${summary}\n\n## Defects\n${defects}${coverageReport(run, untested)}`,
         }),
       };
     }
@@ -627,6 +926,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     if (walkFiles(testsDir, testsDir).length === 0) {
       problems.push("you have not written any acceptance tests under tests/");
     }
+    problems.push(...uncovered(untested));
     if (problems.length > 0) {
       return { result: { error: `Cannot pass yet: ${problems.join("; ")}.` } };
     }
@@ -645,16 +945,18 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       result: { ok: true },
       done: finishResult({
         passed: true,
-        summary: `${summary}\n\n_QA evidence:_ \`${lastRun?.command}\` · ${lastRun?.tests} tests · Dev baseline \`${baseline?.command}\` · ${baseline?.tests} tests`,
+        summary: `${summary}\n\n_QA evidence:_ \`${lastRun?.command}\` · ${lastRun?.tests} tests · Dev baseline \`${baseline?.command}\` · ${baseline?.tests} tests${lastRun ? coverageReport(lastRun, untested) : ""}${
+          notes.length ? `\n\n${notes.map((n) => `:warning: ${n}`).join("\n")}` : ""
+        }`,
       }),
     };
   }
 
   /** The latest run already supports a verdict, so the only step left is calling finish(). */
   const readyToFinish = (): boolean => {
-    if (verificationProblems(lastRun, dirty, minTests).length === 0) return true;
+    if (verificationProblems(lastRun, dirty, minTests).length === 0) return uncovered().length === 0;
     // QA may also finish on a failing run: that is the evidence for a 'fail' verdict.
-    return isQa && !dirty && !!lastRun && lastRun.isRunner && !lastRun.loadFailed && lastRun.tests > 0;
+    return isQa && !dirty && !!lastRun && lastRun.isRunner && !lastRun.loadFailed && lastRun.tests > 0 && lastRun.exitCode !== 0;
   };
 
   let turnLimit = maxTurns;

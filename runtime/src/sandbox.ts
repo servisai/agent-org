@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { QA_BROWSER_IMAGE } from "./qaBrowser.js";
 import {
   copyWorkspace,
   resolveInside,
@@ -14,6 +15,7 @@ const ALLOWED_IMAGES = new Set([
   "python:3.12-alpine",
   "alpine:3.20",
   "ubuntu:24.04",
+  QA_BROWSER_IMAGE,
 ]);
 
 export interface SandboxSpec {
@@ -87,6 +89,8 @@ export function buildDockerArgs(p: {
   if (workdir && (!/^[a-zA-Z0-9._/-]+$/.test(workdir) || workdir.split("/").includes(".."))) {
     throw new Error(`Invalid sandbox workdir: ${p.workdir}`);
   }
+  // Chromium needs more memory and processes than a plain test run
+  const browser = p.image === QA_BROWSER_IMAGE;
   const mounts = ["-v", `${p.workspaceDir}:/workspace`];
   if (p.readOnlyApp) mounts.push("-v", `${path.join(p.workspaceDir, "app")}:/workspace/app:ro`);
   return [
@@ -102,8 +106,8 @@ export function buildDockerArgs(p: {
     "--cap-add=FOWNER",
     "--cap-add=SETUID",
     "--cap-add=SETGID",
-    "--pids-limit=128",
-    "--memory=512m",
+    `--pids-limit=${browser ? 512 : 128}`,
+    `--memory=${browser ? "1g" : "512m"}`,
     "--cpus=1",
     ...mounts,
     "-w",
