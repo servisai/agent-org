@@ -592,21 +592,27 @@ async function finalizeTask(params: {
   }
 
   if (sandboxSpec) {
-    if (params.dept.trust_gates.sandbox_exec === "auto") {
+    const canAutoRun =
+      params.dept.trust_gates.sandbox_exec === "auto" && sandboxSpec.allowNetwork !== true;
+    if (canAutoRun) {
       await postThread(
         params.channelId,
         params.taskId,
-        `:gear: Running automatically in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\`): \`${sandboxSpec.command}\``
+        `:gear: Running automatically in isolated Docker sandbox (\`${sandboxSpec.image ?? "node:22-alpine"}\` · \`network: off\`): \`${sandboxSpec.command}\``
       );
-      await agentQueue.add("execute-approved-action", {
-        kind: "execute-approved-action",
-        taskId: params.taskId,
-        department: params.dept.name,
-        channelId: params.channelId,
-        gateId: 0,
-        actionCategory: "sandbox_exec",
-        payload: { department: params.dept.name, spec: sandboxSpec },
-      });
+      await agentQueue.add(
+        "execute-approved-action",
+        {
+          kind: "execute-approved-action",
+          taskId: params.taskId,
+          department: params.dept.name,
+          channelId: params.channelId,
+          gateId: 0,
+          actionCategory: "sandbox_exec",
+          payload: { department: params.dept.name, spec: sandboxSpec },
+        },
+        { jobId: `auto-sandbox-${params.taskId}-${Date.now()}` }
+      );
     } else {
       const gateId = await createApprovalGate({
         taskId: params.taskId,
@@ -884,48 +890,53 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
       const targetChannelId = await resolveSlackChannelId(slack, targetDept.channel);
       if (!targetChannelId) continue;
 
-      // Dedupe before posting to Slack so BullMQ retries never duplicate messages or tasks
+      // Dedupe before posting to Slack; release claim if dispatch fails so retries can recover
       const dedupeKey = `handoff-sent:${payload.gateId}:${idx}`;
       const claimed = await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX");
       if (!claimed) continue;
 
-      const safeSourceTaskId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const sourceWorkspaceHint =
-        ENV.qaWorkflowMode === "pre_uat" &&
-        payload.department === "development" &&
-        h.department === "qa-testing"
-          ? `\n\nSource Workspace (for \`sandbox-exec.sourceWorkspace\`): \`development/${safeSourceTaskId}\` (mounted at \`/workspace/app\`)`
-          : "";
+      try {
+        const safeSourceTaskId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const sourceWorkspaceHint =
+          ENV.qaWorkflowMode === "pre_uat" &&
+          payload.department === "development" &&
+          h.department === "qa-testing"
+            ? `\n\nSource Workspace (for \`sandbox-exec.sourceWorkspace\`): \`development/${safeSourceTaskId}\` (mounted at \`/workspace/app\`)`
+            : "";
 
-      const posted = await slack.chat.postMessage({
-        channel: targetChannelId,
-        text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}${sourceWorkspaceHint}`,
-      });
-      const newTaskId = posted.ts ?? `${Date.now()}`;
-      await upsertTask({
-        taskId: newTaskId,
-        department: h.department,
-        channelId: targetChannelId,
-        status: "queued",
-        summary: h.title,
-        parentTaskId: payload.taskId,
-        rootTaskId,
-        rootChannelId,
-        sourceTaskId: payload.taskId,
-      });
-      await agentQueue.add(
-        "lead-task",
-        {
-          kind: "lead-task",
+        const posted = await slack.chat.postMessage({
+          channel: targetChannelId,
+          text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}${sourceWorkspaceHint}`,
+        });
+        const newTaskId = posted.ts ?? `${Date.now()}`;
+        await upsertTask({
           taskId: newTaskId,
           department: h.department,
           channelId: targetChannelId,
-          userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
-          requestedBy: `handoff:${payload.department}`,
-        },
-        { jobId: `handoff-${payload.gateId}-${idx}` }
-      );
-      dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);
+          status: "queued",
+          summary: h.title,
+          parentTaskId: payload.taskId,
+          rootTaskId,
+          rootChannelId,
+          sourceTaskId: payload.taskId,
+        });
+        await agentQueue.add(
+          "lead-task",
+          {
+            kind: "lead-task",
+            taskId: newTaskId,
+            department: h.department,
+            channelId: targetChannelId,
+            userText: `${h.title}\n\n${h.prompt}${sourceWorkspaceHint}`,
+            requestedBy: `handoff:${payload.department}`,
+          },
+          { jobId: `handoff-${payload.gateId}-${idx}` }
+        );
+        dispatched.push(`*${h.department}* (\`task:${newTaskId}\`)`);
+      } catch (err) {
+        await redisConnection.del(dedupeKey);
+        throw err;
+      }
     }
     if (payload.channelId && dispatched.length > 0) {
       await postThread(
@@ -940,20 +951,28 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
   if (payload.actionCategory === "sandbox_exec") {
     const spec = payload.payload.spec as SandboxSpec | undefined;
     if (spec?.command) {
-      const result = await runInDockerSandbox({
-        department: payload.department,
-        taskId: payload.taskId,
-        spec,
-      });
-      const output = [
-        `:terminal: *Sandbox Result* (\`${result.image}\` · exit \`${result.exitCode}\`)`,
-        result.stdout ? `*stdout*\n\`\`\`\n${result.stdout.slice(0, 2500)}\n\`\`\`` : "",
-        result.stderr ? `*stderr*\n\`\`\`\n${result.stderr.slice(0, 1500)}\n\`\`\`` : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      if (payload.channelId) {
-        await postThread(payload.channelId, payload.taskId, output);
+      // Cache sandbox result by taskId + gateId so BullMQ retries of post-sandbox steps don't re-run Docker
+      const receiptKey = `sandbox-ran:${payload.taskId}:${payload.gateId}`;
+      const cached = await redisConnection.get(receiptKey);
+      const result = cached
+        ? (JSON.parse(cached) as Awaited<ReturnType<typeof runInDockerSandbox>>)
+        : await runInDockerSandbox({
+            department: payload.department,
+            taskId: payload.taskId,
+            spec,
+          });
+      if (!cached) {
+        await redisConnection.set(receiptKey, JSON.stringify(result), "EX", 3600);
+        const output = [
+          `:terminal: *Sandbox Result* (\`${result.image}\` · exit \`${result.exitCode}\`)`,
+          result.stdout ? `*stdout*\n\`\`\`\n${result.stdout.slice(0, 2500)}\n\`\`\`` : "",
+          result.stderr ? `*stderr*\n\`\`\`\n${result.stderr.slice(0, 1500)}\n\`\`\`` : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        if (payload.channelId) {
+          await postThread(payload.channelId, payload.taskId, output);
+        }
       }
 
       const dept = departments.get(payload.department);
@@ -1073,7 +1092,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
                 userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA stdout:\n${result.stdout.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
                 requestedBy: "system:qa-passed",
               },
-              { jobId: `qa-passed-${payload.taskId}-${Date.now()}` }
+              { jobId: `qa-passed-${payload.taskId}-${payload.gateId}` }
             );
           }
         }

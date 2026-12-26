@@ -43,7 +43,7 @@ In Terminal 2:
 cd runtime
 npm run dev:slack
 ```
-This connects to Slack via Socket Mode and starts the LAN HTTP artifact server on port `3100` (check the startup log for your LAN URL).
+This connects to Slack via Socket Mode and starts the HTTP artifact server on port `3100` (defaults to `127.0.0.1`; set `ARTIFACTS_HOST=0.0.0.0` in `.env` for Wi-Fi LAN previews).
 
 ### 4. Start the Worker Box
 In Terminal 3:

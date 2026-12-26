@@ -13,7 +13,7 @@ const ALLOWED_IMAGES = new Set([
 export interface SandboxSpec {
   image?: string;
   sourceWorkspace?: string; // e.g. "development/1798040760.537879" -> copied to /workspace/app
-  allowNetwork?: boolean;   // defaults to false (--network=none) unless npm/pip install is needed
+  allowNetwork?: boolean;   // defaults to false (--network=none); set true when installs/downloads are needed
   files?: Record<string, string>;
   command: string;
 }

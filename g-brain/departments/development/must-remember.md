@@ -14,11 +14,13 @@
 ```sandbox-exec
 {
   "image": "node:22-alpine",
+  "allowNetwork": false,
   "files": { "package.json": "...", "index.js": "..." },
   "command": "node index.js"
 }
 ```
-- The runtime will gate execution behind human approval and run it inside an isolated Docker container.
+- Set `"allowNetwork": true` whenever the command installs packages (`npm install`, `npm ci`, `pip install`) or downloads anything; omit or set `false` for offline runs.
+- The runtime auto-runs offline sandboxes and gates network-enabled sandboxes behind human approval.
 
 ## Persistent UAT & Prod Deployments
 - **`sandbox-exec` is ephemeral (`--rm`)**: Never tell the user to open `http://localhost:3000` from `sandbox-exec` — nothing stays running after tests exit.
