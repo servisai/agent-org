@@ -241,7 +241,7 @@ export function collectSnapshot(dir: string, maxBytes = 24_000): string {
     const chunk = `--- ${rel} ---\n${body}\n`;
     if (used + chunk.length > maxBytes) {
       chunks.push(`--- ${rel} --- (omitted: size budget reached)\n`);
-      break;
+      continue; // a smaller file may still fit
     }
     chunks.push(chunk);
     used += chunk.length;

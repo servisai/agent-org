@@ -17,6 +17,7 @@ import {
   TestResults,
   Untested,
 } from "./acceptance.js";
+import { editText, readPart, searchFiles } from "./fileTools.js";
 import { GenerateParams, generateWithRetry } from "./llm.js";
 import { billedTokens, TokenUsage } from "./pricing.js";
 import { readServices, SERVICES_FILE } from "./services.js";
@@ -100,11 +101,42 @@ const listFiles: FunctionDeclaration = {
 };
 const readFile: FunctionDeclaration = {
   name: "read_file",
-  description: "Read a text file from the workspace (first 12,000 characters).",
+  description:
+    "Read a text file from the workspace. A long file comes in parts: the answer then says which lines you got and where to continue.",
   parameters: {
     type: Type.OBJECT,
-    properties: { path: { type: Type.STRING, description: "Relative path, e.g. 'server.js' or 'app/server.js'" } },
+    properties: {
+      path: { type: Type.STRING, description: "Relative path, e.g. 'server.js' or 'app/server.js'" },
+      from_line: { type: Type.INTEGER, description: "First line to read, default 1" },
+    },
     required: ["path"],
+  },
+};
+const searchFilesDecl: FunctionDeclaration = {
+  name: "search_files",
+  description: "Find where a text occurs in the workspace (plain text, any case). Returns path:line: text.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: "Text to look for, e.g. a function name, route or element id" },
+      subdir: { type: Type.STRING, description: "Relative directory, default '.'" },
+    },
+    required: ["query"],
+  },
+};
+const editFile: FunctionDeclaration = {
+  name: "edit_file",
+  description:
+    "Change part of an existing file by replacing exact text. Any edit invalidates earlier test runs: re-run before finishing.",
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      path: { type: Type.STRING, description: "Relative path inside the workspace" },
+      old_text: { type: Type.STRING, description: "Text to replace, copied exactly, with enough context to occur only once" },
+      new_text: { type: Type.STRING, description: "Replacement" },
+      replace_all: { type: Type.BOOLEAN, description: "Replace every occurrence, default false" },
+    },
+    required: ["path", "old_text", "new_text"],
   },
 };
 const writeFile: FunctionDeclaration = {
@@ -183,11 +215,13 @@ const finishQa: FunctionDeclaration = {
   },
 };
 
+const fileTools = [listFiles, searchFilesDecl, readFile, writeFile, editFile];
+
 export function toolsFor(department: "development" | "qa-testing", allowInstall: boolean): FunctionDeclaration[] {
-  if (department === "qa-testing") return [listFiles, readFile, writeFile, runSandboxDecl, finishQa];
+  if (department === "qa-testing") return [...fileTools, runSandboxDecl, finishQa];
   return allowInstall
-    ? [listFiles, readFile, writeFile, installDeps, runSandboxDecl, finishDev]
-    : [listFiles, readFile, writeFile, runSandboxDecl, finishDev];
+    ? [...fileTools, installDeps, runSandboxDecl, finishDev]
+    : [...fileTools, runSandboxDecl, finishDev];
 }
 
 const DEV_PROTOCOL = `## TOOL PROTOCOL (Development)
@@ -198,6 +232,7 @@ You work in a private workspace through tools. Never paste source code into chat
 4. Call finish only after the latest run exited 0 with tests executed and no file changed since. The runtime records that exact run, and QA replays it on a clean copy of this tree.
 5. The build must be deployable. The runtime starts it with \`npm start\` in a container and sets the PORT environment variable. So the workspace root needs a package.json with a \`start\` script, even without dependencies (or a Dockerfile for other stacks), and the app must listen on \`process.env.PORT\` on all interfaces, not only localhost. Do not write docker-compose.yml: the runtime generates it and picks the port.
 Your turns are limited: when you need several files, request them all in one turn with parallel read_file calls.
+Keep the code easy to change: split it into modules with one purpose each, preferably under 400 lines, instead of one large file. In an existing build, find the place with search_files and change it with edit_file; use write_file for new files.
 6. Data that must outlive the process belongs in a database, never in memory or files: files are lost with every deployment. When the task needs stored data, use PostgreSQL:
    - Declare it with ${SERVICES_FILE} in the workspace root: {"services": ["postgres"]}. The runtime then sets DATABASE_URL (PostgreSQL 16, database owner) in the sandbox, in QA and in the deployment. Do not install or mock a database, and do not hard-code or default the address.
    - Use the \`pg\` package with parameterised queries, transactions for changes that belong together, and constraints (NOT NULL, UNIQUE, CHECK, foreign keys) in the schema. ORMs that download an engine cannot be installed.
@@ -211,7 +246,7 @@ The runtime has already replayed Dev's own verification on a clean copy; its res
 1. Read the requirements/acceptance criteria and the code. Write independent acceptance tests under tests/ with write_file (you may ONLY write under tests/). Derive them from the requirements, not from the code's current behaviour.
 2. Run them with run_sandbox from the workspace root using a recognised test runner, e.g. \`node --test "tests/**/*.test.js"\` (name your files tests/<name>.test.js; do not pass a bare directory, Node 22 rejects it). Your tests can start the app from ../app (if the app writes files, copy it first: \`cp -r /workspace/app /tmp/app\`).
 3. finish with verdict 'pass' only after a passing, test-backed run of your tests with no write since. If the app is wrong, run the failing tests, then finish with verdict 'fail' and list each defect with reproduction steps. Do not weaken tests to make them pass.
-Your turns are limited: read all the files you need in one turn with parallel read_file calls, and write your tests early.`;
+Your turns are limited: read all the files you need in one turn with parallel read_file calls, find things in a large build with search_files, and write your tests early. Group tests in several files by topic, and change them with edit_file.`;
 
 const QA_CHECKLIST_PROTOCOL = `
 
@@ -454,7 +489,7 @@ function verificationProblems(run: RunRecord | null, dirty: boolean, minTests: n
 
 /** Short, content-free description of a tool call for the trace (never file contents). */
 function describeCall(name: string, args: Record<string, unknown>, result: Record<string, unknown>): string {
-  const target = args.path ?? args.command ?? args.verdict ?? args.subdir ?? "";
+  const target = args.path ?? args.command ?? args.query ?? args.verdict ?? args.subdir ?? "";
   const outcome = result.error
     ? ` -> error: ${String(result.error).slice(0, 160)}`
     : "exitCode" in result
@@ -723,7 +758,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           const sub = assertReadable(String(args.subdir ?? "."));
           const target = resolveInside(workspaceDir, sub);
           const files = walkFiles(target, fs.realpathSync(workspaceDir));
-          return { result: { files: files.slice(0, 200), truncated: files.length > 200 } };
+          return { result: { files: files.slice(0, 1000), truncated: files.length > 1000 } };
         }
         case "read_file": {
           const rel = assertReadable(String(args.path ?? ""));
@@ -731,7 +766,32 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
             return { result: { error: `File not found: ${rel}` } };
           }
-          return { result: { content: fs.readFileSync(target, "utf-8").slice(0, 12_000) } };
+          return { result: { ...readPart(fs.readFileSync(target, "utf-8"), Number(args.from_line ?? 1)) } };
+        }
+        case "search_files": {
+          const query = String(args.query ?? "");
+          if (!query.trim()) return { result: { error: "query is required" } };
+          const target = resolveInside(workspaceDir, assertReadable(String(args.subdir ?? ".")));
+          return { result: { ...searchFiles(target, fs.realpathSync(workspaceDir), query) } };
+        }
+        case "edit_file": {
+          const rel = validateWritePath(String(args.path ?? ""), isQa);
+          const target = resolveInside(workspaceDir, rel);
+          if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+            return { result: { error: `File not found: ${rel}` } };
+          }
+          const content = editText(
+            fs.readFileSync(target, "utf-8"),
+            String(args.old_text ?? ""),
+            String(args.new_text ?? ""),
+            args.replace_all === true
+          );
+          if (Buffer.byteLength(content) > MAX_WRITE_BYTES) {
+            return { result: { error: `File too large (max ${MAX_WRITE_BYTES} bytes)` } };
+          }
+          fs.writeFileSync(target, content, "utf-8");
+          dirty = true;
+          return { result: { ok: true, path: rel } };
         }
         case "write_file": {
           const rel = validateWritePath(String(args.path ?? ""), isQa);
@@ -815,8 +875,9 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
               testsExecuted: tests,
               isRecognisedTestRunner: isRunner,
               image: res.image,
-              stdout: res.stdout.slice(0, 3000),
-              stderr: res.stderr.slice(0, 2000),
+              // Head and tail, already limited by the sandbox: a long run ends with its failures
+              stdout: res.stdout,
+              stderr: res.stderr,
               ...(isQa && checklist && isRunner ? { acceptanceChecks: describeCoverage(lastRun) } : {}),
               ...(loadFailed ? { hint: LOAD_FAILED_HINT } : {}),
             },
