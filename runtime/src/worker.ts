@@ -10,6 +10,7 @@ import {
 } from "./brain.js";
 import { CodingLoopResult, runCodingLoop } from "./codingLoop.js";
 import { generateWithRetry } from "./llm.js";
+import { billedTokens, estimateUsd, TokenUsage } from "./pricing.js";
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
@@ -79,17 +80,6 @@ type AnyJobPayload =
   | SynthesizePayload
   | ApprovedActionPayload
   | DailyReportPayload;
-
-function estimateUsd(model: string, inputTokens: number, outputTokens: number): number {
-  if (model.startsWith("ollama:")) return 0;
-  if (model.includes("flash-lite")) {
-    return inputTokens * (0.075 / 1_000_000) + outputTokens * (0.3 / 1_000_000);
-  }
-  const isPro = model.includes("pro");
-  const inRate = isPro ? 1.25 / 1_000_000 : 0.15 / 1_000_000;
-  const outRate = isPro ? 5.0 / 1_000_000 : 0.6 / 1_000_000;
-  return inputTokens * inRate + outputTokens * outRate;
-}
 
 async function generateText(params: {
   model: string;
@@ -187,10 +177,10 @@ async function trackUsage(params: {
   taskId?: string;
   department: string;
   model: string;
-  usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+  usageMetadata?: TokenUsage;
 }) {
-  const inputTokens = params.usageMetadata?.promptTokenCount ?? 0;
-  const outputTokens = params.usageMetadata?.candidatesTokenCount ?? 0;
+  const usage = params.usageMetadata ?? {};
+  const { input: inputTokens, output: outputTokens } = billedTokens(usage);
   if (inputTokens === 0 && outputTokens === 0) return;
   await recordTokenUsage({
     taskId: params.taskId,
@@ -198,7 +188,7 @@ async function trackUsage(params: {
     model: params.model,
     inputTokens,
     outputTokens,
-    estimatedCostUsd: estimateUsd(params.model, inputTokens, outputTokens),
+    estimatedCostUsd: estimateUsd(params.model, usage),
   });
 
   const budget = getDeptBudget(params.department);
