@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { CodingLoopParams, Content, GenerateFn, runCodingLoop, toolsFor, validateWritePath } from "./codingLoop.js";
+import { saveSpec } from "./acceptance.js";
+import { BrowserUnavailableError, CodingLoopParams, Content, GenerateFn, runCodingLoop, toolsFor, validateWritePath } from "./codingLoop.js";
 import { SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
@@ -708,4 +709,146 @@ test("no grace turns without a qualifying run; the model is warned before the li
   // turn 1 has 6 left (no warning); turn 2 has 5 left, noted once, on the last result only
   assert.deepEqual(seen.responses.slice(0, 4).map((r) => r.turnsLeft), [undefined, undefined, undefined, 5]);
   assert.match(String(seen.responses[3].turnsLeftNote), /run your tests now/);
+});
+
+// ------------------------------------------------------------------------------------------------
+// Specification, browser and memory between attempts
+// ------------------------------------------------------------------------------------------------
+
+const CHECKS = JSON.stringify({
+  checks: [
+    { req: "REQ-1", text: "Blank amount shows 'Required'", ui: true },
+    { req: "REQ-2", text: "Amounts above 100 are rejected", ui: true },
+  ],
+  decisions: ["Use 'Required', not 'Missing'."],
+});
+
+/** Answers the checklist request, then plays the script. Keeps the first prompt of the tool loop. */
+function withChecklist(turns: Part[][], seen: Seen, prompts: string[]): GenerateFn {
+  const play = scripted(turns, seen);
+  return async (args) => {
+    if (args.tools.length === 0) return { parts: [say(CHECKS)] };
+    if (args.contents.length === 1) prompts.push(String(args.contents[0].parts[0].text));
+    return play(args);
+  };
+}
+
+/** Sandbox with a browser: `out(run)` is the output, `opened(run)` the tests that opened the app. */
+function browserSandbox(seen: Seen, run: (n: number) => { exitCode: number; out: string; opened?: string[] }) {
+  let n = 0;
+  return fakeSandbox(seen, ({ spec, workspaceDir }) => {
+    if (spec.command.includes("probe.js")) return { exitCode: 0, out: 'QA_PROBE {"started":true,"html":true}\n' };
+    if (!spec.command.includes("tests/")) return { exitCode: 0, out: TAP(3) }; // replay of Dev's run
+    const r = run(++n);
+    put(workspaceDir, ".factory/browser.jsonl", (r.opened ?? []).map((t) => JSON.stringify({ test: t })).join("\n"));
+    return r;
+  });
+}
+
+const RUN = call("run_sandbox", { command: 'node --test "tests/**/*.test.js"' });
+const WRITE = call("write_file", { path: "tests/a.test.js", content: "// my acceptance test" });
+
+function specBuild(): string {
+  const dev = id("dev");
+  makeVerifiedBuild(dev, { "public/index.html": "<html></html>", "app.test.js": "//" });
+  saveSpec(dev, "- REQ-1 blank amount shows 'Required'\n- REQ-2 0 to 100 only");
+  return dev;
+}
+
+test("Dev gets the full specification and the numbered checks", async () => {
+  const seen = newSeen();
+  const prompts: string[] = [];
+  const dev = id("dev");
+  saveSpec(dev, "- REQ-1 blank amount shows 'Required'\n- REQ-2 0 to 100 only");
+  const res = await runCodingLoop({
+    ...baseDev(dev),
+    specTaskId: dev,
+    generate: withChecklist([[RUN], [call("finish", { summary: "x" })]], seen, prompts),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(res.passed, true);
+  assert.match(prompts[0], /REQ-2 0 to 100 only/);
+  assert.match(prompts[0], /- AC-2 \(REQ-2\) \[screen\]: Amounts above 100 are rejected/);
+  assert.match(prompts[0], /not 'Missing'/);
+});
+
+test("QA cannot pass until every check has a passing test that used the browser", async () => {
+  const seen = newSeen();
+  const dev = specBuild();
+  const pass = call("finish", { verdict: "pass", summary: "ok" });
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), dev),
+    specTaskId: dev,
+    browserImage: async () => "browser-image",
+    generate: withChecklist([[WRITE], [RUN], [pass], [RUN], [pass], [RUN], [pass]], seen, []),
+    runSandbox: browserSandbox(seen, (n) => {
+      if (n === 1) return { exitCode: 0, out: `${TAP(24)}ok 25 - AC-1 blank\n`, opened: ["AC-1 blank"] };
+      const out = "ok 1 - AC-1 blank\nok 2 - AC-2 limit\n# tests 2\n";
+      return { exitCode: 0, out, opened: n === 2 ? ["AC-1 blank"] : ["AC-1 blank", "AC-2 limit"] };
+    }),
+  });
+  const refusals = seen.responses.filter((r) => typeof r.error === "string").map((r) => String(r.error));
+  assert.match(refusals[0], /no passing test named after AC-2/);
+  assert.match(refusals[1], /AC-2 must be tested on the running app in the browser/);
+  assert.equal(res.passed, true);
+  assert.match(res.summary, /2 of 2 passed, 2 of them in a browser/);
+  assert.ok(seen.specs.slice(1).every((s) => s.spec.image === "browser-image"));
+});
+
+test("QA is asked once for all defects before a 'fail' goes back to Development", async () => {
+  const seen = newSeen();
+  const dev = specBuild();
+  const fail = call("finish", { verdict: "fail", summary: "bad", defects: "AC-1: no message" });
+  const res = await runCodingLoop({
+    ...baseQa(id("qa"), dev),
+    specTaskId: dev,
+    browserImage: async () => "browser-image",
+    generate: withChecklist([[WRITE], [RUN], [fail], [fail]], seen, []),
+    runSandbox: browserSandbox(seen, () => ({ exitCode: 1, out: "not ok 1 - AC-1 blank\n# tests 1\n" })),
+  });
+  assert.match(lastError(seen), /AC-2 have no test yet/);
+  assert.equal(res.defect, true);
+});
+
+test("QA: an app with a user interface is blocked, not passed, when the browser is unavailable", async () => {
+  const seen = newSeen();
+  const dev = specBuild();
+  await assert.rejects(
+    runCodingLoop({
+      ...baseQa(id("qa"), dev),
+      browserImage: async () => {
+        throw new Error("no docker build");
+      },
+      generate: scripted([[WRITE]], seen),
+      runSandbox: browserSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+    }),
+    (e: unknown) => e instanceof BrowserUnavailableError && /no docker build/.test(e.message)
+  );
+});
+
+test("a new attempt starts with what the earlier one did, and forgets it after a result", async () => {
+  const seen = newSeen();
+  const prompts: string[] = [];
+  const dev = specBuild();
+  const qa = id("qa");
+  const attempt = (turns: Part[][], maxTurns: number, out: string) =>
+    runCodingLoop({
+      ...baseQa(qa, dev),
+      specTaskId: dev,
+      browserImage: async () => "browser-image",
+      maxTurns,
+      generate: withChecklist(turns, seen, prompts),
+      runSandbox: browserSandbox(seen, () => ({ exitCode: 0, out, opened: ["AC-1", "AC-2"] })),
+    });
+  const first = await attempt([[WRITE], [RUN]], 2, "ok 1 - AC-1 blank\n# tests 1\n");
+  assert.equal(first.failureKind, "max_turns");
+  const second = await attempt([[RUN], [call("finish", { verdict: "pass", summary: "ok" })]], 9, "ok 1 - AC-1\nok 2 - AC-2\n# tests 2\n");
+  assert.equal(second.passed, true);
+  await attempt([[RUN]], 1, "");
+
+  assert.doesNotMatch(prompts[0], /Earlier attempts/);
+  assert.match(prompts[1], /passed AC-1; failed none; without a test AC-2/);
+  assert.match(prompts[1], /1\. write_file tests\/a\.test\.js/);
+  assert.match(prompts[1], /\/\/ my acceptance test/);
+  assert.doesNotMatch(prompts[2], /Earlier attempts/);
 });

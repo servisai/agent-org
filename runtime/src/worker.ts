@@ -1,6 +1,7 @@
 import path from "node:path";
 import { App } from "@slack/bolt";
 import { Job, UnrecoverableError, Worker } from "bullmq";
+import { addHumanMessage, loadSpec, saveSpec, specForPrompt, specFromPmOutput } from "./acceptance.js";
 import { buildDailyReport } from "./board.js";
 import {
   loadDepartmentContext,
@@ -8,7 +9,7 @@ import {
   saveLesson,
   writeLogbookEntry,
 } from "./brain.js";
-import { CodingLoopResult, runCodingLoop } from "./codingLoop.js";
+import { BrowserUnavailableError, CodingLoopResult, runCodingLoop } from "./codingLoop.js";
 import { generateWithRetry } from "./llm.js";
 import { billedTokens, estimateUsd, TokenUsage } from "./pricing.js";
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
@@ -39,6 +40,7 @@ import {
   WorkerSubtaskPayload,
 } from "./queue.js";
 import { followUpJobId } from "./jobIds.js";
+import { ensureQaBrowserImage } from "./qaBrowser.js";
 import { redactSecrets } from "./redact.js";
 import { runInDockerSandbox, SandboxSpec } from "./sandbox.js";
 import {
@@ -544,7 +546,11 @@ async function finalizeTask(params: {
     const gateId = await createApprovalGate({
       taskId: params.taskId,
       actionCategory: "handoff",
-      payload: { department: params.dept.name, handoffs },
+      payload: {
+        department: params.dept.name,
+        handoffs,
+        ...(params.dept.name === "product-management" ? { spec: specFromPmOutput(finalOutput) } : {}),
+      },
     });
     await postApprovalPrompt({
       channelId: params.channelId,
@@ -750,7 +756,7 @@ async function routeQaDefect(args: {
       channelId: devTask.channel_id,
       userText:
         `Fix the defects QA reported against your build. Work in the EXISTING workspace (list_files / read_file); do not start over.\n\n` +
-        `Original ticket: ${devTask.summary ?? "(see thread)"}\n\nQA report:\n${loopRes.summary.slice(0, 3500)}\n\n` +
+        `Original ticket: ${devTask.summary ?? "(see thread)"}\n\nQA report:\n${loopRes.summary.slice(0, 12_000)}\n\n` +
         `Add or update automated tests so each defect is covered, then re-verify.`,
       requestedBy: "system:qa-defect",
     },
@@ -769,6 +775,9 @@ async function handleCodingTask(args: {
   const isQa = payload.department === "qa-testing";
   const department = payload.department as "development" | "qa-testing";
   const currentTask = await getTask(payload.taskId);
+  const specTaskId = isQa ? (currentTask?.source_task_id ?? null) : payload.taskId;
+  // Requests typed in the Development channel, and later replies in a Development thread
+  if (!isQa && !/^(system|handoff):/.test(payload.requestedBy)) addHumanMessage(payload.taskId, payload.userText);
 
   const budgetCheck = () =>
     assertWithinDailyBudget({
@@ -792,6 +801,17 @@ async function handleCodingTask(args: {
       userPrompt: payload.userText,
       sourceTaskId: isQa ? (currentTask?.source_task_id ?? null) : null,
       requestedSourceWorkspace: hintMatch?.[0] ?? null,
+      specTaskId,
+      browserImage: isQa
+        ? () =>
+            ensureQaBrowserImage(() =>
+              postThread(
+                payload.channelId,
+                payload.taskId,
+                ":hourglass_flowing_sand: Building the browser QA uses to test apps. This happens once and can take several minutes."
+              )
+            )
+        : undefined,
       // With a target repo the build ships through that repo's own pipeline instead.
       requireDeployable: !isQa && !ENV.targetRepoUrl,
       beforeTurn: budgetCheck,
@@ -804,7 +824,11 @@ async function handleCodingTask(args: {
         }),
     });
   } catch (err) {
-    if (err instanceof WorkspaceNotFoundError || err instanceof BuildIntegrityError) {
+    if (
+      err instanceof WorkspaceNotFoundError ||
+      err instanceof BuildIntegrityError ||
+      err instanceof BrowserUnavailableError
+    ) {
       // Deterministic failure: retrying cannot fix it. Say exactly what is wrong, once.
       await ticketProvider.updateStatus({
         department: payload.department,
@@ -884,7 +908,7 @@ async function handleCodingTask(args: {
         ...payload,
         userText:
           `${base}${RETRY_MARKER}\nAttempt ${attempts}/${MAX_CODING_ATTEMPTS} ended without a verified result (${loopRes.failureKind ?? "unknown"}).\n` +
-          `${loopRes.summary.slice(0, 900)}\nThe workspace still contains your previous files: continue from them (list_files / read_file) and fix the problem.`,
+          `What the earlier attempts did, and the files they left, is listed at the end.`,
         requestedBy: "system:coding-retry",
       },
       { jobId: followUpJobId("coding-retry", payload.taskId, jobId) }
@@ -905,10 +929,15 @@ async function handleCodingTask(args: {
     channelId: payload.channelId,
     status: "done",
   });
+  // Tell the humans how contradictions in the specification were read, while they can still object
+  const decisions =
+    !isQa && loopRes.checklist?.decisions.length
+      ? `\n\n:scales: *Where the specification was unclear, this build and QA follow:*\n${loopRes.checklist.decisions.map((d) => `- ${d}`).join("\n")}\nReply in this thread to change one.`
+      : "";
   await postThread(
     payload.channelId,
     payload.taskId,
-    `:white_check_mark: *${payload.department}* verified (test-backed run, exit \`0\`).\n\n${loopRes.summary.slice(0, 2500)}`
+    `:white_check_mark: *${payload.department}* verified (test-backed run, exit \`0\`).\n\n${loopRes.summary.slice(0, 6000)}${decisions}`
   );
 
   if (!isQa) {
@@ -935,6 +964,7 @@ async function handleCodingTask(args: {
       currentTask.root_task_id,
       `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\`). Handing back to *product-management* for Release Readiness Gate...`
     );
+    const spec = loadSpec(devTaskId);
     await agentQueue.add(
       "lead-task",
       {
@@ -942,7 +972,7 @@ async function handleCodingTask(args: {
         taskId: currentTask.root_task_id,
         department: "product-management",
         channelId: currentTask.root_channel_id,
-        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
+        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 4000)}\n\n${spec ? `Your PRD, as given to Development and QA:\n${specForPrompt(spec)}\n\n` : ""}Name every check QA lists as not tested, so the human who approves knows. Review against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
         requestedBy: "system:qa-passed",
         releaseSourceTaskId: devTaskId || undefined,
       },
@@ -1032,11 +1062,14 @@ async function afterDevPassed(args: {
   }
 
   try {
-    const requirements = payload.userText.split(RETRY_MARKER)[0].slice(0, 3000);
+    // Without a stored specification the ticket text is all there is
+    const requirements = loadSpec(payload.taskId)
+      ? "the full specification and its acceptance checks, which the runtime adds to your task."
+      : `\n${payload.userText.split(RETRY_MARKER)[0].slice(0, 3000)}`;
     const qaPrompt =
       `Verify the build for: ${currentTask?.summary ?? payload.userText.slice(0, 200)}\n\n` +
       `Build under test: development task:${payload.taskId} · build ${buildId}. The runtime resolves it from the task graph and mounts it read-only at /workspace/app.\n\n` +
-      `Requirements and acceptance criteria from the originating ticket:\n${requirements}\n\n` +
+      `Requirements and acceptance criteria from the originating ticket: ${requirements}\n\n` +
       `Dev summary:\n${loopRes.summary.slice(0, 1500)}` +
       (advisory ? `\n\nAdvisory review notes (non-binding):\n${advisory.slice(0, 800)}` : "");
     const posted = await slack.chat.postMessage({
@@ -1236,7 +1269,7 @@ async function handleSynthesizeTask(job: Job<SynthesizePayload>) {
       taskId: payload.taskId,
       channelId: payload.channelId,
       department: payload.department,
-      prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final deliverable for the Slack thread. IMPORTANT: Preserve any valid \`\`\`sandbox-exec\`\`\`, \`\`\`deploy-env\`\`\`, \`\`\`html\`\`\`, and \`\`\`handoffs\`\`\` fenced JSON/HTML blocks from the worker outputs (do not drop them or paste raw source code outside \`sandbox-exec.files\`).`,
+      prompt: `Original request:\n${payload.userText}\n\nWorker outputs:\n${workerOutputs}\n\nSynthesize a concise, actionable final deliverable for the Slack thread. IMPORTANT: Preserve any valid \`\`\`sandbox-exec\`\`\`, \`\`\`deploy-env\`\`\`, \`\`\`html\`\`\`, and \`\`\`handoffs\`\`\` fenced JSON/HTML blocks, and the full text of every requirement (REQ-*) and acceptance criterion, from the worker outputs (do not drop them or paste raw source code outside \`sandbox-exec.files\`).`,
     })) || workerOutputs;
 
   await finalizeTask({
@@ -1293,6 +1326,11 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}${sourceWorkspaceHint}`,
         });
         const newTaskId = posted.ts ?? `${Date.now()}`;
+        if (h.department === "development") {
+          // The ticket is only the PM's summary; Development and QA also need the text behind it.
+          const spec = typeof payload.payload.spec === "string" ? payload.payload.spec : "";
+          saveSpec(newTaskId, `## Development ticket: ${h.title}\n${h.prompt}\n\n## Product specification\n${spec || "(none)"}`);
+        }
         await upsertTask({
           taskId: newTaskId,
           department: h.department,
