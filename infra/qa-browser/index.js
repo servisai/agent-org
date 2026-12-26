@@ -10,10 +10,12 @@
  *   });
  *
  * Every openApp() starts its own copy of the build with `npm start`, exactly as a deployment would,
- * and closes it when the test ends. Each opened page is logged for the runtime, which only accepts a
+ * and closes it when the test ends. When the sandbox has a database (DATABASE_URL), every copy also
+ * gets its own empty one. Each opened page is logged for the runtime, which only accepts a
  * user-interface check as tested when a browser test for it was opened here.
  */
 const { spawn } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
@@ -34,7 +36,40 @@ function freePort() {
   });
 }
 
-/** Start a private, writable copy of the build. Resolves once it answers HTTP. */
+/** An empty database for one copy of the app, or null when the build does not use one. */
+async function createDatabase() {
+  if (!process.env.DATABASE_URL) return null;
+  const { Client, Pool } = require("pg");
+  const admin = async (sql) => {
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    try {
+      await client.query(sql);
+    } finally {
+      await client.end();
+    }
+  };
+  const name = `app_${randomBytes(8).toString("hex")}`;
+  await admin(`CREATE DATABASE ${name}`);
+  const url = new URL(process.env.DATABASE_URL);
+  url.pathname = `/${name}`;
+  const pool = new Pool({ connectionString: url.href, max: 2, idleTimeoutMillis: 500 });
+  pool.on("error", () => {}); // connections cut by DROP DATABASE
+  return {
+    url: url.href,
+    db: { query: (sql, params) => pool.query(sql, params) },
+    drop: async () => {
+      await pool.end();
+      await admin(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+    },
+  };
+}
+
+/**
+ * Start a private, writable copy of the build. Resolves once it answers HTTP.
+ * @returns { url, db, restart, stop }  `db.query(sql, params)` reads the app's own database (null
+ *          without one); `restart()` stops the app and starts it again with the same data and address
+ */
 async function startApp() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-"));
   fs.cpSync(APP_DIR, dir, {
@@ -45,11 +80,40 @@ async function startApp() {
   if (fs.existsSync(deps)) fs.symlinkSync(deps, path.join(dir, "node_modules"));
 
   const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const database = await createDatabase();
+  let running = null;
+
+  const stop = async () => {
+    await running?.kill();
+    await database?.drop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  const start = async () => {
+    running = launch(dir, port, database ? { DATABASE_URL: database.url } : {});
+    return running.ready(url);
+  };
+  const restart = async () => {
+    await running.kill();
+    await start();
+  };
+
+  try {
+    const first = await start();
+    return { url, db: database?.db ?? null, restart, stop, ...first };
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+/** Run `npm start` in `dir`. */
+function launch(dir, port, extraEnv) {
   let log = "";
   let exited = null;
   const child = spawn("npm", ["start"], {
     cwd: dir,
-    env: { ...process.env, PORT: String(port), NODE_TEST_CONTEXT: undefined },
+    env: { ...process.env, ...extraEnv, PORT: String(port), NODE_TEST_CONTEXT: undefined },
     detached: true, // own process group, so npm and the server it starts stop together
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -66,7 +130,8 @@ async function startApp() {
     exited = code ?? 1;
   });
 
-  const stop = () => {
+  /** Resolves when the port is free again, so the app can be started on it once more. */
+  const kill = async () => {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {
@@ -74,27 +139,33 @@ async function startApp() {
     }
     child.stdout.destroy();
     child.stderr.destroy();
-    fs.rmSync(dir, { recursive: true, force: true });
+    for (let i = 0; i < 50 && !(await canListen(port)); i++) await new Promise((r) => setTimeout(r, 50));
   };
 
-  const url = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + START_TIMEOUT_MS;
-  for (;;) {
-    if (exited !== null) {
-      stop();
-      throw new Error(`The app stopped while starting (\`npm start\`, exit ${exited}).\n${log}`);
-    }
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
-      return { url, stop, status: res.status, contentType: res.headers.get("content-type") ?? "", body: await res.text() };
-    } catch {
-      if (Date.now() > deadline) {
-        stop();
-        throw new Error(`The app did not answer on PORT=${port} within ${START_TIMEOUT_MS / 1000}s after \`npm start\`.\n${log}`);
+  const ready = async (url) => {
+    const deadline = Date.now() + START_TIMEOUT_MS;
+    for (;;) {
+      if (exited !== null) throw new Error(`The app stopped while starting (\`npm start\`, exit ${exited}).\n${log}`);
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
+        return { status: res.status, contentType: res.headers.get("content-type") ?? "", body: await res.text() };
+      } catch {
+        if (Date.now() > deadline) {
+          throw new Error(`The app did not answer on PORT=${port} within ${START_TIMEOUT_MS / 1000}s after \`npm start\`.\n${log}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
       }
-      await new Promise((r) => setTimeout(r, 100));
     }
-  }
+  };
+  return { ready, kill };
+}
+
+function canListen(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once("error", () => resolve(false));
+    srv.listen(port, () => srv.close(() => resolve(true)));
+  });
 }
 
 // One browser per test file; it closes shortly after the last page so the process can exit.
@@ -122,8 +193,8 @@ function releaseBrowser() {
 /**
  * @param t   the node:test context of the running test (its name must contain the check id)
  * @param options.viewport   e.g. { width: 390, height: 844 }
- * @returns { page, url, errors }  a Playwright page on the app's start page; `errors` collects
- *          uncaught exceptions in the page
+ * @returns { page, url, errors, db, restart }  a Playwright page on the app's start page; `errors`
+ *          collects uncaught exceptions in the page; `db` and `restart` as in startApp()
  */
 async function openApp(t, options = {}) {
   if (!t || typeof t.name !== "string" || typeof t.after !== "function") {
@@ -134,7 +205,7 @@ async function openApp(t, options = {}) {
   let context;
   t.after(async () => {
     await context?.close();
-    app.stop();
+    await app.stop();
     releaseBrowser();
   });
   const browser = await getBrowser();
@@ -146,7 +217,7 @@ async function openApp(t, options = {}) {
   await page.goto(app.url, { waitUntil: "load" });
   fs.mkdirSync(path.dirname(EVIDENCE), { recursive: true });
   fs.appendFileSync(EVIDENCE, `${JSON.stringify({ test: t.fullName ?? t.name })}\n`);
-  return { page, url: app.url, errors };
+  return { page, url: app.url, errors, db: app.db, restart: app.restart };
 }
 
 module.exports = { openApp, startApp };

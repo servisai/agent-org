@@ -82,5 +82,6 @@ The worker pulls jobs from Redis/BullMQ, runs `g-brain` context loading, Dev ↔
 - **Retries continue.** A failed attempt leaves its steps, check results and last output in `.factory/attempts.json`, and the next attempt starts with them.
 - **Network:** `run_sandbox` is always offline; Dev gets one fixed `npm ci|install --ignore-scripts` step via `install_dependencies` (`LOOP_ALLOW_INSTALL=false` disables it).
 - **Every fix round reaches QA**, even if Dev changed nothing. An unchanged build that was already tested is reported in the thread, not skipped silently.
-- **UAT deploys the build QA passed.** Each app and environment keeps its own port, starting at 4100.
+- **UAT deploys the build QA passed.** Each app and environment keeps its own port, starting at 4100. A deployment only counts as ready once the app answers; otherwise its log is posted.
+- **Apps can have a PostgreSQL database.** A build declares it in `factory.json` (`{"services": ["postgres"]}`) and reads `DATABASE_URL`. Every sandbox command gets an empty, offline database; in QA every opened app gets its own. In UAT and production each app has its own database container and volume, so data survives redeployments. The credentials are in `deployments/<app>/<env>.env`. Apps never get the factory's own database.
 - Tests: `cd runtime && npm test` (no Docker, Redis or Slack needed).

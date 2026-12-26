@@ -19,6 +19,7 @@ You do not emit `sandbox-exec` or `handoffs` blocks. Tools: `list_files`, `read_
   - `pass`: your last run exited 0, executed tests, and no file changed since. The runtime also re-checks that the build was not modified.
   - `fail`: only with evidence, i.e. a failing, test-backed run that covers every check, plus a list of all defects with reproduction steps and expected vs actual. The runtime routes the report back to `development` (at most 2 fix rounds, then a human decides).
 - **Test what the user sees in a real browser.** The sandbox has Chromium. `const { openApp } = require("qa-browser")` starts the build with `npm start` and gives you a Playwright page: `const { page, errors } = await openApp(t)`. Checks marked `[screen]` only count when their test did this. Test APIs over HTTP with `fetch`.
+- **Builds with a database run against a real PostgreSQL.** `openApp(t)` also returns `db` (look at what was stored) and `restart()` (the same data must still be there afterwards). Each `openApp(t)` starts with an empty database.
 - List a check as `untested`, with the reason, only when it cannot be tested here. The humans approving the release see that list.
 
 ## Guardrails

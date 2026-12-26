@@ -24,7 +24,7 @@ flowchart LR
 ## 2. Greenfield vs. Brownfield
 
 ### Greenfield (New Apps)
-1. `development` stages code + `Dockerfile` + `docker-compose.yml` in `sandbox-exec`.
+1. `development` builds the app; the runtime generates `docker-compose.yml`, and a `Dockerfile` for Node apps. If `factory.json` declares `postgres`, the stack includes a PostgreSQL container with its own volume (`docker-compose -p uat-<app> down -v` deletes that data).
 2. On **Approve** for `deploy_uat` (`"mode": "greenfield"`), `runtime/src/deploy.ts` copies the workspace to `deployments/<app>/<env>/` and starts a persistent stack (`docker-compose -p uat-<app> up -d --build`).
 3. QA and business users test the live LAN/staging URL; once approved, `promote_prod` deploys the same verified artifact to Prod.
 
