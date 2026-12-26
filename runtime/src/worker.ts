@@ -9,6 +9,7 @@ import {
   saveLesson,
   writeLogbookEntry,
 } from "./brain.js";
+import { runCodingLoop } from "./codingLoop.js";
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
@@ -484,6 +485,10 @@ async function finalizeTask(params: {
     try {
       const parsed = JSON.parse(handoffMatch[1].trim()) as HandoffItem[];
       handoffs = parsed.filter((h) => h.department && departments.has(h.department) && h.title && h.prompt);
+      // Enforce PM -> Dev -> QA state machine: PM cannot skip Dev to spawn QA directly
+      if (params.dept.name === "product-management") {
+        handoffs = handoffs.filter((h) => h.department !== "qa-testing");
+      }
       if (handoffs.length > 0) {
         const listText = handoffs
           .map((h) => `• *#${h.department}* [${(h.priority ?? "p1").toUpperCase()}]: ${h.title}`)
@@ -731,6 +736,219 @@ async function handleLeadTask(payload: LeadTaskPayload) {
 
   const ctx = await loadDepartmentContext(payload.department, payload.userText);
   const systemPrompt = await formatContextPrompt(dept, ctx);
+
+  // Strict State Machine + Multi-Turn Coding Loop for Development & QA
+  if (payload.department === "development" || payload.department === "qa-testing") {
+    await assertWithinDailyBudget({
+      department: payload.department,
+      model: dept.model.lead,
+      channelId: payload.channelId,
+      taskId: payload.taskId,
+    });
+
+    const currentTask = await getTask(payload.taskId);
+    let sourceWorkspace: string | undefined;
+    if (payload.department === "qa-testing") {
+      const wsMatch = payload.userText.match(/development\/[a-zA-Z0-9._-]+/);
+      if (wsMatch) {
+        sourceWorkspace = wsMatch[0];
+      } else if (currentTask?.source_task_id) {
+        sourceWorkspace = `development/${currentTask.source_task_id.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      }
+    }
+
+    const loopRes = await runCodingLoop({
+      department: payload.department,
+      taskId: payload.taskId,
+      model: dept.model.lead,
+      systemPrompt,
+      userPrompt: payload.userText,
+      sourceWorkspace,
+    });
+
+    await trackUsage({
+      taskId: payload.taskId,
+      department: payload.department,
+      model: dept.model.lead,
+      usageMetadata: {
+        promptTokenCount: loopRes.totalInputTokens,
+        candidatesTokenCount: loopRes.totalOutputTokens,
+      },
+    });
+
+    writeLogbookEntry({
+      department: payload.department,
+      taskId: payload.taskId,
+      summary: payload.userText.slice(0, 140),
+      details: `${loopRes.summary}\n\n## Last Sandbox Output (exit ${loopRes.lastExitCode})\nstdout:\n${loopRes.lastStdout}\nstderr:\n${loopRes.lastStderr}`,
+    });
+
+    if (!loopRes.passed) {
+      const attempts = await incrementTaskAttempt(payload.taskId);
+      const MAX_ATTEMPTS = 3;
+      await ticketProvider.updateStatus({
+        department: payload.department,
+        taskId: payload.taskId,
+        status: "blocked",
+      });
+      if (attempts >= MAX_ATTEMPTS) {
+        await upsertTask({
+          taskId: payload.taskId,
+          department: payload.department,
+          channelId: payload.channelId,
+          status: "blocked",
+        });
+        await postThread(
+          payload.channelId,
+          payload.taskId,
+          `:octagonal_sign: *${payload.department}* failed after ${attempts}/${MAX_ATTEMPTS} attempts (exit ${loopRes.lastExitCode}). Human intervention required.\n\n${loopRes.summary.slice(0, 1500)}`
+        );
+        return;
+      }
+      await postThread(
+        payload.channelId,
+        payload.taskId,
+        `:recycle: Attempt ${attempts}/${MAX_ATTEMPTS} failed (exit ${loopRes.lastExitCode}) — retrying...`
+      );
+      await agentQueue.add(
+        "lead-task",
+        {
+          ...payload,
+          userText: `${payload.userText}\n\nPrevious attempt (${attempts}/${MAX_ATTEMPTS}) failed with exitCode=${loopRes.lastExitCode}.\nstdout:\n${loopRes.lastStdout.slice(0, 1200)}\nstderr:\n${loopRes.lastStderr.slice(0, 1200)}\nFix the issues and pass run_sandbox.`,
+          requestedBy: "system:coding-retry",
+        },
+        { jobId: `coding-retry-${payload.taskId}-${attempts}` }
+      );
+      return;
+    }
+
+    // Passed! (exitCode === 0)
+    await resetTaskAttempt(payload.taskId);
+    await ticketProvider.updateStatus({
+      department: payload.department,
+      taskId: payload.taskId,
+      status: "done",
+    });
+    await upsertTask({
+      taskId: payload.taskId,
+      department: payload.department,
+      channelId: payload.channelId,
+      status: "done",
+    });
+
+    await postThread(
+      payload.channelId,
+      payload.taskId,
+      `:white_check_mark: *${payload.department}* passed sandbox verification (exit \`0\`).\n\n${loopRes.summary.slice(0, 2500)}`
+    );
+
+    // State Machine: Dev passed -> commit PR + auto-trigger QA
+    if (payload.department === "development") {
+      const appName =
+        (currentTask?.summary ?? `app-${payload.taskId}`)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || `app-${payload.taskId}`;
+
+      if (ENV.gitToken || ENV.targetRepoUrl) {
+        const prRes = await commitDevSandboxToPr({
+          appName,
+          taskId: payload.taskId,
+          commitMessage: `feat(${appName}): ${currentTask?.summary ?? payload.taskId} [task:${payload.taskId}]`,
+        }).catch((err) => {
+          console.warn("Dev feature-branch PR failed:", err);
+          return null;
+        });
+        if (prRes?.prUrl || prRes?.branch) {
+          await postThread(
+            payload.channelId,
+            payload.taskId,
+            `:git: Committed Dev code to branch \`${prRes.branch}\`${prRes.prUrl ? ` · PR: ${prRes.prUrl}` : ""}`
+          );
+        }
+      }
+
+      const qaChannelId = await resolveSlackChannelId(slack, "#agent-qa-testing");
+      if (qaChannelId) {
+        const safeDevId = payload.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const qaPrompt = `Verify the build for: ${currentTask?.summary ?? payload.userText.slice(0, 200)}\n\nSource Workspace: development/${safeDevId} (mounted at /workspace/app)\n\nDev Summary:\n${loopRes.summary.slice(0, 1500)}\n\nRead the files in /workspace/app, write automated tests verifying the requirements, and run them via run_sandbox.`;
+        const dedupeKey = `auto-qa:${payload.taskId}`;
+        if (await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX")) {
+          const posted = await slack.chat.postMessage({
+            channel: qaChannelId,
+            text: `:incoming_envelope: *Auto-Handoff from development* (source \`task:${payload.taskId}\`)\n${qaPrompt.slice(0, 2500)}`,
+          });
+          const qaTaskId = posted.ts ?? `${Date.now()}`;
+          await upsertTask({
+            taskId: qaTaskId,
+            department: "qa-testing",
+            channelId: qaChannelId,
+            status: "queued",
+            summary: `QA: ${currentTask?.summary ?? payload.taskId}`.slice(0, 200),
+            parentTaskId: payload.taskId,
+            rootTaskId: currentTask?.root_task_id ?? payload.taskId,
+            rootChannelId: currentTask?.root_channel_id ?? payload.channelId,
+            sourceTaskId: payload.taskId,
+          });
+          await agentQueue.add(
+            "lead-task",
+            {
+              kind: "lead-task",
+              taskId: qaTaskId,
+              department: "qa-testing",
+              channelId: qaChannelId,
+              userText: qaPrompt,
+              requestedBy: "handoff:development",
+            },
+            { jobId: `auto-qa-${payload.taskId}` }
+          );
+          await postThread(
+            payload.channelId,
+            payload.taskId,
+            `:arrow_right: Auto-dispatched to *qa-testing* (\`task:${qaTaskId}\`).`
+          );
+        }
+      }
+      return;
+    }
+
+    // State Machine: QA passed -> notify PM Release Readiness Gate
+    if (
+      payload.department === "qa-testing" &&
+      currentTask?.root_task_id &&
+      currentTask?.root_channel_id &&
+      currentTask.root_task_id !== payload.taskId
+    ) {
+      const devTaskId = currentTask.parent_task_id ?? currentTask.source_task_id ?? "";
+      const devTask = devTaskId ? await getTask(devTaskId) : null;
+      const dynamicAppName =
+        (devTask?.summary ?? currentTask.summary ?? `app-${currentTask.root_task_id}`)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 32) || `app-${currentTask.root_task_id}`;
+
+      await postThread(
+        currentTask.root_channel_id,
+        currentTask.root_task_id,
+        `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\` · exit \`0\`). Handing back to *product-management* for Release Readiness Gate...`
+      );
+      await agentQueue.add(
+        "lead-task",
+        {
+          kind: "lead-task",
+          taskId: currentTask.root_task_id,
+          department: "product-management",
+          channelId: currentTask.root_channel_id,
+          userText: `Release Readiness Gate: QA verification passed (exit 0) for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 1500)}\n\nReview against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
+          requestedBy: "system:qa-passed",
+        },
+        { jobId: `qa-passed-${payload.taskId}-loop` }
+      );
+    }
+    return;
+  }
 
   const raw =
     (await generateText({
