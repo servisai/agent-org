@@ -214,6 +214,52 @@ test("a declared database reaches every sandbox run: Dev, the baseline replay an
   for (const s of seen.specs) assert.deepEqual(s.spec.services, ["postgres"]);
 });
 
+test("Dev: fixes one line deep in a large file, and the edit invalidates the earlier run", async () => {
+  const seen = newSeen();
+  const taskId = id("dev");
+  const dir = workspaceDirFor("development", taskId);
+  const big = Array.from({ length: 3000 }, (_, i) => `const value${i} = ${i}; // filler to make it long`).join("\n");
+  put(dir, "big.js", big);
+  put(dir, ".factory/secret.json", "value2900");
+  const run = call("run_sandbox", { command: "node --test" });
+  const res = await runCodingLoop({
+    ...baseDev(taskId),
+    generate: scripted(
+      [
+        [run],
+        [call("read_file", { path: "big.js" }), call("search_files", { query: "VALUE2900 =" })],
+        [call("read_file", { path: "big.js", from_line: 2890 })],
+        [call("edit_file", { path: "big.js", old_text: "value2900 = 2900;", new_text: "value2900 = '$&';" })],
+        [call("finish", { summary: "x" })],
+        [run],
+        [call("finish", { summary: "x" })],
+      ],
+      seen
+    ),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(1) })),
+  });
+  assert.equal(res.passed, true);
+  const [, start, found, end, , refusal] = seen.responses;
+  assert.match(String(start.note), /continue with from_line \d+/);
+  assert.deepEqual(found.matches, ["big.js:2901: const value2900 = 2900; // filler to make it long"]);
+  assert.match(String(end.content), /value2900/);
+  assert.equal(end.lines, "2890-3000 of 3000");
+  assert.match(String(refusal.error), /files changed since the last run/);
+  assert.equal(fs.readFileSync(path.join(dir, "big.js"), "utf-8"), big.replace("= 2900;", () => "= '$&';"));
+});
+
+test("QA: edit_file is limited to tests/, like write_file", async () => {
+  const seen = newSeen();
+  const devId = id("dev");
+  makeVerifiedBuild(devId);
+  await runCodingLoop({
+    ...baseQa(id("qa"), devId),
+    maxTurns: 1,
+    generate: scripted([[call("edit_file", { path: "app/server.js", old_text: "app", new_text: "x" })]], seen),
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(3) })),
+  }).then((r) => assert.match(r.trace.join(), /only write test files under tests/));
+});
+
 test("Dev: prose answers are nudged twice, then fail as no_finish (no silent pass)", async () => {
   const seen = newSeen();
   const res = await runCodingLoop({
@@ -580,7 +626,7 @@ test("QA happy path records evidence for both the Dev baseline and QA's own run"
   assert.equal(res.defect, false);
   assert.match(res.summary, /5 tests/);
   assert.match(res.summary, /Dev baseline `node --test` · 3 tests/);
-  assert.deepEqual(seen.tools[0], ["list_files", "read_file", "write_file", "run_sandbox", "finish"]);
+  assert.deepEqual(seen.tools[0], ["list_files", "search_files", "read_file", "write_file", "edit_file", "run_sandbox", "finish"]);
 });
 
 // ------------------------------------------------------------------------------------------------
