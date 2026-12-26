@@ -87,8 +87,9 @@ export function checklistPrompt(spec: string): string {
 Rules:
 - One check per testable rule. Split sentences, bullets and tables that hold several rules: every limit, default value, error message, empty or invalid input, button, and effect of one control on another is its own check.
 - Each check must be understandable alone: state the action and the exact expected result, quoting exact texts and values from the specification.
+- Read every section, not only the numbered requirements. Goals, success metrics, scenarios, tables and notes often contain testable rules too (a size, a visual cue, a limit), and each of those needs a check.
 - Cover everything in the ticket's scope. If the ticket covers only part of the specification, leave out the rest. Do not invent requirements.
-- Leave out goals and opinions that no test can decide.
+- Leave out only statements that no test can decide, such as opinions.
 - "ui" is true when a user would observe the result on a screen, also when it is a calculated value.
 - When the specification contradicts itself, choose one reading (numbered requirements win over examples, wireframes and scenarios), write the check for that reading only, and add a line to "decisions".
 - At most ${MAX_CHECKS} checks.
@@ -103,32 +104,60 @@ ${specForPrompt(spec)}`;
 
 /** Validates a model's split. Requirements in the specification that it skipped are returned. */
 export function parseChecklist(reply: string, spec: string): { list: Checklist | null; missing: string[] } {
-  const start = reply.indexOf("{");
-  const end = reply.lastIndexOf("}");
-  let raw: { checks?: unknown; decisions?: unknown };
+  const raw = parseJsonObject(reply);
+  const checks = toChecks(raw?.checks);
+  if (!raw || checks.length === 0) return { list: null, missing: [] };
+  const decisions = (Array.isArray(raw.decisions) ? raw.decisions : []).filter((d): d is string => typeof d === "string");
+  return {
+    list: { specHash: specHash(spec), checks, decisions },
+    missing: uncoveredReqs(spec, checks),
+  };
+}
+
+/** Second look at the list: rules are easily missed outside the numbered requirements. */
+export function reviewPrompt(spec: string, list: Checklist, uncovered: string[]): string {
+  return `Below are a specification and the acceptance checks someone derived from it. Go through the specification section by section, including goals, success metrics, scenarios and notes, and find testable rules in the ticket's scope that no check covers.
+${uncovered.length ? `\nNo check refers to ${uncovered.join(", ")}. Add checks for them unless the ticket leaves them out of scope.\n` : ""}
+Rules: one check per missing rule, understandable alone, with the action and the exact expected result. Do not repeat or reword existing checks, do not invent requirements, and respect the decisions listed. "ui" is true when a user would observe the result on a screen.
+
+Reply with only this JSON (an empty list when nothing is missing):
+{"missing":[{"req":"REQ-1","text":"...","ui":true}]}
+
+---
+## Existing checks
+${renderChecklist(list)}
+
+---
+${specForPrompt(spec)}`;
+}
+
+/** The JSON object in a model's reply, or null. */
+function parseJsonObject(reply: string): Record<string, unknown> | null {
   try {
-    raw = JSON.parse(reply.slice(start, end + 1)) as typeof raw;
+    const value = JSON.parse(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1)) as unknown;
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
   } catch {
-    return { list: null, missing: [] };
+    return null;
   }
-  const items = (Array.isArray(raw.checks) ? raw.checks : []) as Array<Partial<Check> | null>;
-  const checks = items
+}
+
+/** Number usable checks from AC-<first> on. */
+function toChecks(raw: unknown, first = 1): Check[] {
+  return ((Array.isArray(raw) ? raw : []) as Array<Partial<Check> | null>)
     .filter((c) => typeof c?.text === "string" && c.text.trim())
-    .slice(0, MAX_CHECKS)
+    .slice(0, Math.max(0, MAX_CHECKS - first + 1))
     .map((c, i) => ({
-      id: `AC-${i + 1}`,
+      id: `AC-${first + i}`,
       req: typeof c?.req === "string" ? c.req.trim() : "",
       text: String(c?.text).trim().replace(/\s+/g, " "),
       ui: c?.ui !== false,
     }));
-  if (checks.length === 0) return { list: null, missing: [] };
-  const covered = new Set(checks.flatMap((c) => reqIds(c.req)));
-  const decisions = (Array.isArray(raw.decisions) ? raw.decisions : []).filter((d): d is string => typeof d === "string");
-  return {
-    list: { specHash: specHash(spec), checks, decisions },
-    missing: reqIds(spec).filter((id) => !covered.has(id)),
-  };
 }
+
+const uncoveredReqs = (spec: string, checks: Check[]): string[] => {
+  const covered = new Set(checks.flatMap((c) => reqIds(c.req)));
+  return reqIds(spec).filter((id) => !covered.has(id));
+};
 
 /** One check per requirement id, for when the model's split is unusable. */
 export function fallbackChecklist(spec: string): Checklist {
@@ -155,23 +184,15 @@ export async function ensureChecklist(p: {
   }
 
   const prompt = checklistPrompt(p.spec);
-  let best: Checklist | null = null;
-  let missing: string[] = [];
-  let hint = "";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const res = parseChecklist(await p.ask(prompt + hint), p.spec);
-    if (res.list) {
-      best = res.list;
-      missing = res.missing;
-      if (missing.length === 0) break;
-      hint = `\n\n---\nYour previous list had no check for ${missing.join(", ")}. Reply with the complete list, or cover them now. If the ticket leaves one out of scope, that is fine.`;
-    } else {
-      hint = "\n\n---\nYour previous reply was not usable JSON. Reply with only the JSON object.";
-    }
-  }
-  const list = best ?? fallbackChecklist(p.spec);
-  if (best && missing.length > 0) {
-    list.decisions.push(`No check covers ${missing.join(", ")}: treated as outside this ticket.`);
+  const first =
+    parseChecklist(await p.ask(prompt), p.spec).list ??
+    parseChecklist(await p.ask(`${prompt}\n\n---\nYour previous reply was not usable JSON. Reply with only the JSON object.`), p.spec).list;
+  const list = first ?? fallbackChecklist(p.spec);
+  if (first) {
+    const review = parseJsonObject(await p.ask(reviewPrompt(p.spec, list, uncoveredReqs(p.spec, list.checks))));
+    list.checks.push(...toChecks(review?.missing, list.checks.length + 1));
+    const missing = uncoveredReqs(p.spec, list.checks);
+    if (missing.length > 0) list.decisions.push(`No check covers ${missing.join(", ")}: treated as outside this ticket.`);
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(list, null, 2), "utf-8");
@@ -227,6 +248,38 @@ export function readBrowserEvidence(log: string): Set<string> {
     }
   }
   return ids;
+}
+
+export function testReviewPrompt(checks: Check[], tests: string): string {
+  return `You review acceptance tests before a release. For every check below, compare the test that carries its id with the full text of the check. Report a check when its test could pass although the app breaks part of that check, for example:
+- the check names several values, limits, messages or fields and the test covers only some of them;
+- the test looks only at whether something is present, while the check states how it behaves;
+- the test asserts nothing relevant, or asserts something looser than the exact result in the check.
+Do not report style, duplicated code, or anything the check does not state.
+
+Reply with only this JSON (an empty list when every test covers its check):
+{"gaps":[{"id":"AC-1","missing":"what the test must additionally do and assert"}]}
+
+## Checks
+${checks.map((c) => `- ${c.id}: ${c.text}`).join("\n")}
+
+## Tests
+${tests}`;
+}
+
+export interface TestGap {
+  id: string;
+  missing: string;
+}
+
+/** Gaps the test review reported for these checks; null when the reply is unusable. */
+export function parseTestReview(reply: string, checks: Check[]): TestGap[] | null {
+  const raw = parseJsonObject(reply);
+  if (!Array.isArray(raw?.gaps)) return null;
+  const known = new Set(checks.map((c) => c.id));
+  return (raw.gaps as Array<Partial<TestGap> | null>)
+    .map((g) => ({ id: checkIdsIn(String(g?.id ?? ""))[0] ?? "", missing: String(g?.missing ?? "").trim() }))
+    .filter((g) => known.has(g.id) && g.missing);
 }
 
 export interface Untested {
