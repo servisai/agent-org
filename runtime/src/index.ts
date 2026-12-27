@@ -2,7 +2,7 @@ import { App, type types } from "@slack/bolt";
 import { startArtifactsServer } from "./artifactsServer.js";
 import { syncBoardMarkdown } from "./board.js";
 import { ENV, loadDepartments } from "./config.js";
-import { isRetryOutdated, resolveApprovalGate, resetTaskAttempt, updateBoardItemStatus, upsertTask } from "./db.js";
+import { getTask, isRetryOutdated, resolveApprovalGate, resetTaskAttempt, updateBoardItemStatus, upsertTask } from "./db.js";
 import { RETRY_ACTION, withoutButton } from "./deployRetry.js";
 import { agentQueue } from "./queue.js";
 
@@ -46,12 +46,14 @@ app.message(async ({ message, say }) => {
   // One Slack thread = one task
   const taskId = ("thread_ts" in message && message.thread_ts) || message.ts;
 
+  // The summary says what the thread is about, so a later reply does not replace it
+  const known = await getTask(taskId);
   await upsertTask({
     taskId,
     department: dept,
     channelId: message.channel,
     status: "queued",
-    summary: message.text.slice(0, 200),
+    summary: known?.summary ? undefined : message.text.slice(0, 200),
   });
   await resetTaskAttempt(taskId);
 

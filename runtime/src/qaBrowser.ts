@@ -6,7 +6,7 @@ import { ROOT_DIR } from "./config.js";
  * Sandbox image with Node, Chromium and the `qa-browser` helper, so QA can open the app like a user.
  * Built from infra/qa-browser on first use. Bump the version whenever that folder changes.
  */
-export const QA_BROWSER_IMAGE = "agent-org-qa-browser:1.66.1-2";
+export const QA_BROWSER_IMAGE = "agent-org-qa-browser:1.66.1-3";
 
 const BUILD_TIMEOUT_MS = 20 * 60_000;
 

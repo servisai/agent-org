@@ -13,6 +13,7 @@ import { readServices, SERVICES_FILE } from "./services.js";
  *           runtime when Dev's verification passes.
  *     QA:   app/    = a fresh copy of Dev's build, mounted read-only into the sandbox
  *           tests/  = the only place QA may write
+ *           base/  = for a change to an app with a database: the deployed version, read-only
  *
  * The upstream workspace is always resolved from the task graph (tasks.source_task_id).
  * Text written by a model is never trusted to name a folder.
@@ -27,6 +28,11 @@ export function safeId(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+/** App names are used in folder, container and repository names. */
+export function safeAppName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+}
+
 const DEPT_RE = /^[a-z0-9-]+$/;
 
 export function workspaceDirFor(department: string, taskId: string): string {
@@ -38,6 +44,8 @@ export function workspaceDirFor(department: string, taskId: string): string {
 const SKIP_DIRS = new Set(["node_modules", ".git"]);
 /** Reserved for the runtime; agents can neither read nor write here. */
 export const RESERVED_DIR = ".factory";
+/** QA of a change: the version that is deployed now, next to app/. */
+export const BASE_DIR = "base";
 
 // --- Errors (all non-retryable: retrying the same job cannot fix them) ---------------------
 
@@ -216,6 +224,31 @@ export function copyWorkspace(
       if (parts.includes("node_modules")) return opts.includeNodeModules === true;
       return !fs.lstatSync(srcPath).isSymbolicLink();
     },
+  });
+}
+
+/** Start a change with a copy of the deployed build. Does nothing when the workspace has files already. */
+export function startFromBuild(baseTaskId: string, workspaceDir: string): void {
+  if (walkFiles(workspaceDir, workspaceDir, { limit: 1 }).length > 0) return;
+  const base = resolveSourceWorkspace({ sourceTaskId: baseTaskId });
+  // Renamed into place, so a crash never leaves half a build that looks like a whole one
+  const partial = `${workspaceDir}.partial`;
+  copyWorkspace(base.dir, partial, { includeNodeModules: true });
+  fs.rmSync(workspaceDir, { recursive: true, force: true });
+  fs.renameSync(partial, workspaceDir);
+}
+
+const MIGRATION_RE = /(?:^|\/)migrations\/(?:.*\/)?(?:[^/]+\.sql|\d[^/]*)$/i;
+
+/**
+ * Migrations of the deployed build that a change edited or removed. The deployed database has already
+ * run them, so the edit would never reach it.
+ */
+export function changedMigrations(baseDir: string, dir: string): string[] {
+  return walkFiles(baseDir, baseDir).filter((rel) => {
+    if (!MIGRATION_RE.test(rel.split(path.sep).join("/"))) return false;
+    const now = path.join(dir, rel);
+    return !fs.existsSync(now) || !fs.readFileSync(now).equals(fs.readFileSync(path.join(baseDir, rel)));
   });
 }
 

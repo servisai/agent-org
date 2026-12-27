@@ -11,7 +11,7 @@
  *
  * Every openApp() starts its own copy of the build with `npm start`, exactly as a deployment would,
  * and closes it when the test ends. When the sandbox has a database (DATABASE_URL), every copy also
- * gets its own empty one. Each opened page is logged for the runtime, which only accepts a
+ * gets its own empty one; with `upgradeFrom` the deployed version fills it first. Each opened page is logged for the runtime, which only accepts a
  * user-interface check as tested when a browser test for it was opened here.
  */
 const { spawn } = require("node:child_process");
@@ -22,6 +22,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const APP_DIR = "/workspace/app";
+const BASE_DIR = "/workspace/base"; // the deployed version, when this build is a change to an app with a database
 const EVIDENCE = "/workspace/.factory/browser.jsonl";
 const START_TIMEOUT_MS = 20_000;
 
@@ -65,20 +66,41 @@ async function createDatabase() {
   };
 }
 
+/** A private, writable copy of a build. */
+function copyBuild(from) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-"));
+  fs.cpSync(from, dir, {
+    recursive: true,
+    filter: (src) => path.relative(from, src).split(path.sep)[0] !== "node_modules",
+  });
+  const deps = path.join(from, "node_modules");
+  if (fs.existsSync(deps)) fs.symlinkSync(deps, path.join(dir, "node_modules"));
+  return dir;
+}
+
+/** Start the deployed version on this database, let the test create data in it, and stop it. */
+async function runPrevious(use, port, url, database) {
+  if (!fs.existsSync(BASE_DIR)) throw new Error("upgradeFrom: this build is not a change to a deployed app with a database");
+  const dir = copyBuild(BASE_DIR);
+  const app = launch(dir, port, { DATABASE_URL: database.url });
+  try {
+    await app.ready(url);
+    await use({ url, db: database.db });
+  } finally {
+    await app.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /**
  * Start a private, writable copy of the build. Resolves once it answers HTTP.
+ * @param options.upgradeFrom   async ({ url, db }) => {...}  runs against the deployed version first;
+ *          the build then starts on the database this leaves behind, as it will when it is deployed
  * @returns { url, db, restart, stop }  `db.query(sql, params)` reads the app's own database (null
  *          without one); `restart()` stops the app and starts it again with the same data and address
  */
-async function startApp() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "app-"));
-  fs.cpSync(APP_DIR, dir, {
-    recursive: true,
-    filter: (src) => path.relative(APP_DIR, src).split(path.sep)[0] !== "node_modules",
-  });
-  const deps = path.join(APP_DIR, "node_modules");
-  if (fs.existsSync(deps)) fs.symlinkSync(deps, path.join(dir, "node_modules"));
-
+async function startApp(options = {}) {
+  const dir = copyBuild(APP_DIR);
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const database = await createDatabase();
@@ -99,6 +121,7 @@ async function startApp() {
   };
 
   try {
+    if (options.upgradeFrom) await runPrevious(options.upgradeFrom, port, url, database);
     const first = await start();
     return { url, db: database?.db ?? null, restart, stop, ...first };
   } catch (err) {
@@ -193,6 +216,7 @@ function releaseBrowser() {
 /**
  * @param t   the node:test context of the running test (its name must contain the check id)
  * @param options.viewport   e.g. { width: 390, height: 844 }
+ * @param options.upgradeFrom   see startApp()
  * @returns { page, url, errors, db, restart }  a Playwright page on the app's start page; `errors`
  *          collects uncaught exceptions in the page; `db` and `restart` as in startApp()
  */
@@ -200,7 +224,7 @@ async function openApp(t, options = {}) {
   if (!t || typeof t.name !== "string" || typeof t.after !== "function") {
     throw new Error("Pass the test context: test('AC-1 ...', async (t) => { const { page } = await openApp(t); ... })");
   }
-  const app = await startApp();
+  const app = await startApp({ upgradeFrom: options.upgradeFrom });
   openPages++;
   let context;
   t.after(async () => {

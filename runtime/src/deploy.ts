@@ -4,7 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { ENV, getHostLanIp, GitProviderName, ROOT_DIR } from "./config.js";
-import { RESERVED_DIR, resolveSourceWorkspace, walkFiles } from "./workspaces.js";
+import { RESERVED_DIR, resolveSourceWorkspace, safeAppName, walkFiles } from "./workspaces.js";
 import { EnvironmentRecord, listEnvironments, upsertEnvironment } from "./db.js";
 import { redactSecrets } from "./redact.js";
 import { composeFor, ensureDatabaseEnvFile, readServices } from "./services.js";
@@ -31,10 +31,6 @@ export interface DeployResult {
   url?: string;
   prUrl?: string;
   details: string;
-}
-
-function safeAppName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
 }
 
 /**

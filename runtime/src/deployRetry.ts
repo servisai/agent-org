@@ -16,6 +16,8 @@ export interface RetryGatePayload extends Record<string, unknown> {
   retryOfGateId: number;
   /** Content hash of the Development build that failed to deploy. */
   buildHash: string;
+  /** Only counts as deployed once the runtime has recorded that (releases.ts). */
+  tracked: true;
 }
 
 function buildHashFor(taskId: string, spec: DeploySpec): string {
@@ -42,6 +44,7 @@ export function retryGateFor(
       retryOfGateId: job.gateId,
       // A second retry keeps the first hash: it is still the build that was approved
       buildHash: (job.payload.buildHash as string | undefined) ?? buildHashFor(job.taskId, spec),
+      tracked: true,
     },
   };
 }

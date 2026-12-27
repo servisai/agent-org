@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { saveSpec } from "./acceptance.js";
+import { saveApp, saveSpec } from "./acceptance.js";
 import { BrowserUnavailableError, CodingLoopParams, Content, GenerateFn, runCodingLoop, toolsFor, validateWritePath } from "./codingLoop.js";
 import { SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
@@ -981,4 +981,91 @@ test("QA: an unusable test review is reported, not hidden", async () => {
   const res = await reviewedQa(newSeen(), [[WRITE], [RUN], [PASS]], ["fine by me"]);
   assert.equal(res.passed, true);
   assert.match(res.summary, /tests were not double-checked/);
+});
+
+// ------------------------------------------------------------------------------------------------
+// Changes to a deployed app
+// ------------------------------------------------------------------------------------------------
+
+const DB_APP = {
+  "server.js": "// uses process.env.DATABASE_URL",
+  "package.json": '{"scripts":{"start":"node server.js"}}',
+  "factory.json": '{"services":["postgres"]}',
+  "migrations/001_init.sql": "CREATE TABLE a();",
+};
+
+test("Dev change: starts from the deployed code, must change something and may not touch released migrations", async () => {
+  const seen = newSeen();
+  const baseId = id("dev");
+  makeVerifiedBuild(baseId, DB_APP);
+  const taskId = id("dev");
+  saveApp(taskId, { appName: "kanban", baseTaskId: baseId });
+  let firstPrompt = "";
+  const model = scripted(
+    [
+      [call("run_sandbox", { command: "npm test" })],
+      [call("finish", { summary: "nothing done" })],
+      [call("write_file", { path: "migrations/001_init.sql", content: "CREATE TABLE a(b int);" })],
+      [call("run_sandbox", { command: "npm test" })],
+      [call("finish", { summary: "edited" })],
+      [call("write_file", { path: "migrations/001_init.sql", content: DB_APP["migrations/001_init.sql"] })],
+      [call("write_file", { path: "migrations/002_b.sql", content: "ALTER TABLE a ADD b int;" })],
+      [call("run_sandbox", { command: "npm test" })],
+      [call("finish", { summary: "done" })],
+    ],
+    seen
+  );
+  const res = await runCodingLoop({
+    ...baseDev(taskId),
+    specTaskId: taskId,
+    requireDeployable: true,
+    generate: async (p) => {
+      firstPrompt ||= String(p.contents[0].parts[0].text);
+      return model(p);
+    },
+    runSandbox: fakeSandbox(seen, () => ({ exitCode: 0, out: TAP(3) })),
+  });
+  assert.equal(res.passed, true);
+  const refusals = seen.responses.filter((r) => r.error).map((r) => String(r.error));
+  assert.equal(refusals.length, 2);
+  assert.match(refusals[0], /identical to the deployed version/);
+  assert.match(refusals[1], /migrations\/001_init\.sql was already applied/);
+  assert.match(firstPrompt, /THIS IS A CHANGE TO A DEPLOYED APP[\s\S]*`kanban`/);
+});
+
+test("QA change: gets the old tests and the deployed version; an update that does not start goes back to Dev", async () => {
+  const baseId = id("dev");
+  makeVerifiedBuild(baseId, DB_APP);
+  const devId = id("dev");
+  makeVerifiedBuild(devId, { ...DB_APP, "migrations/002_b.sql": "ALTER TABLE a ADD b int;" });
+  saveApp(devId, { appName: "kanban", baseTaskId: baseId });
+  const previousTestsDir = path.join(TMP, "old-tests");
+  put(previousTestsDir, "old.test.js", "// AC-1");
+
+  const run = (probe: string, seen: Seen, qaId: string) =>
+    runCodingLoop({
+      ...baseQa(qaId, devId),
+      specTaskId: devId,
+      previousTestsDir,
+      browserImage: async () => "browser",
+      generate: scripted([[call("run_sandbox", { command: "node --test" })], [call("finish", { verdict: "pass", summary: "ok" })]], seen),
+      runSandbox: fakeSandbox(seen, ({ spec }) => ({
+        exitCode: 0,
+        out: spec.command.includes("--update") ? probe : spec.command.includes("probe.js") ? 'QA_PROBE {"started":true,"html":false}' : TAP(3),
+      })),
+    });
+
+  const ok = newSeen();
+  const qaId = id("qa");
+  assert.equal((await run('QA_PROBE {"started":true}', ok, qaId)).passed, true);
+  const dir = workspaceDirFor("qa-testing", qaId);
+  assert.ok(fs.existsSync(path.join(dir, "tests/old.test.js")));
+  assert.ok(fs.existsSync(path.join(dir, "base/migrations/001_init.sql")));
+
+  const broken = newSeen();
+  const res = await run('QA_PROBE {"started":false,"previousStarted":true,"error":"column b contains null values"}', broken, id("qa"));
+  assert.equal(res.defect, true);
+  assert.equal(res.failureKind, "update_failed");
+  assert.match(res.summary, /null values/);
+  assert.equal(broken.tools.length, 0); // no model turn was needed
 });

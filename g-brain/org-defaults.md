@@ -30,6 +30,8 @@ When your output requires downstream work by another department, append a fenced
 ]
 ```
 
+A `development` ticket that changes a deployed app also has `"app": "<app name>"`.
+
 ## UI & Wireframe Standards
 - **Never use Mermaid for UI wireframes** (Slack does not render Mermaid).
 - **In Slack**: Draw screen-by-screen wireframes using clean **Unicode box-drawing** (`┌─┐ │ └─┘`, `[ Button ]`, `[________]`) inside monospace code blocks.

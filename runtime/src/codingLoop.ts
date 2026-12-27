@@ -6,7 +6,8 @@ import {
   Checklist,
   coverageProblems,
   ensureChecklist,
-  loadSpec,
+  loadChange,
+  loadFullSpec,
   parseTestReview,
   readBrowserEvidence,
   readTestResults,
@@ -23,7 +24,9 @@ import { billedTokens, TokenUsage } from "./pricing.js";
 import { readServices, SERVICES_FILE } from "./services.js";
 import { runInDockerSandbox, SandboxResult, SandboxSpec } from "./sandbox.js";
 import {
+  BASE_DIR,
   BuildIntegrityError,
+  changedMigrations,
   collectSnapshot,
   copyWorkspace,
   countTestsExecuted,
@@ -35,6 +38,7 @@ import {
   runnerFailedToLoad,
   resolveInside,
   resolveSourceWorkspace,
+  startFromBuild,
   VerificationRecord,
   walkFiles,
   workspaceDirFor,
@@ -296,6 +300,44 @@ await second.goto(url);
 Without a user interface use startApp() from "qa-browser" in the same way: it returns { url, db, restart, stop }; call \`await stop()\` at the end.
 Check through the app that data survives a restart, that invalid input is rejected and not stored, and that a failed change leaves nothing half done. Use db only to look at what is stored or to prepare data; the table names are in the build's migrations.`;
 
+const devChangeProtocol = (appName: string) => `
+
+## THIS IS A CHANGE TO A DEPLOYED APP
+Your workspace already contains the complete source of \`${appName}\`, as it is deployed and in use, with its tests and dependencies.
+- Start with list_files, then read the code the change touches. Implement only the change and keep everything else as it is: QA tests the existing behaviour again. Do not restructure or restyle parts the change does not need.
+- Checks marked (existing) hold already and must still hold afterwards. Update an existing test only when the change makes it wrong, and never delete one to get a passing run. Add tests for the change.
+- The deployed database holds real data and has already run the migrations in the workspace. Never edit, rename or remove one of those. Add a new, numbered migration that also works on filled tables: a new required column needs a default or a backfill, and a stricter constraint must first deal with rows that break it. Never drop or overwrite user data unless the change request says so.
+- Test the new migration on existing data: apply the old migrations, insert rows, apply the new one, and check the rows.`;
+
+const qaChangeProtocol = (appName: string, retired: string[], hasTests: boolean) => `
+
+## THIS IS A CHANGE TO A DEPLOYED APP
+The build under test is a new version of \`${appName}\`, which is in use. Test the change, and that nothing else broke.
+- ${
+  hasTests
+    ? "tests/ already contains the acceptance tests that the deployed version passed, with the ids of the checks marked (existing). Run them first. Then write tests for the new checks in new files."
+    : "No tests of the deployed version are available, so checks marked (existing) need new tests too."
+}
+- An existing test that fails is a defect, unless it depends on something the change request alters on purpose, such as a new field in a form. Only then adapt that test, and keep what it asserts about its check. A test can also fail only because it looks before the page has updated: run it again on its own, and if it then passes, make it wait for the result instead of weakening it.${
+  retired.length ? `\n- The change replaces ${retired.join(", ")}. Remove or rewrite every existing test for ${retired.length > 1 ? "those ids" : "that id"}.` : ""
+}
+- If an (existing) check contradicts the change request, the change request wins: list that check as untested and give the contradiction as the reason.`;
+
+const QA_UPGRADE_PROTOCOL = `
+
+## UPDATE OF STORED DATA
+The deployed version is in base/ (read-only). Its database holds real data, and the new version starts on that same database. Test this with \`upgradeFrom\`:
+\`\`\`js
+const { page, db } = await openApp(t, {
+  // runs against the deployed version; afterwards it is stopped and the new version starts on the same database
+  upgradeFrom: async ({ url, db }) => {
+    await fetch(url + "/api/items", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Old" }) });
+  },
+});
+// page and db now belong to the new version
+\`\`\`
+Create records the way users do, through the deployed version's own API, with all fields filled in and with optional fields empty. Then check in the new version that nothing is lost or altered, and that the old records can be shown, edited and saved. startApp({ upgradeFrom }) does the same without a browser.`;
+
 /** QA must see the interface, and the browser for that is not available. */
 export class BrowserUnavailableError extends UnrecoverableError {
   constructor(message: string) {
@@ -312,7 +354,8 @@ export type FailureKind =
   | "max_turns"
   | "baseline_failed"
   | "defects_found"
-  | "app_modified";
+  | "app_modified"
+  | "update_failed";
 
 export interface CodingLoopParams {
   department: "development" | "qa-testing";
@@ -326,6 +369,8 @@ export interface CodingLoopParams {
   requestedSourceWorkspace?: string | null;
   /** Development ticket whose stored specification applies (its own id for Dev, the source for QA). */
   specTaskId?: string | null;
+  /** QA of a change: folder with the acceptance tests the deployed version passed. */
+  previousTestsDir?: string | null;
   /** QA: returns the browser sandbox image, building it if needed. Without it nothing runs in a browser. */
   browserImage?: () => Promise<string>;
   maxTurns?: number;
@@ -399,7 +444,8 @@ const MAX_TEST_REVIEWS = 2;
 const LOAD_FAILED_HINT =
   "The test runner could not load its target, so no test ran. Pass test files or a quoted glob, e.g. `node --test \"tests/**/*.test.js\"`, not a directory.";
 const MAX_WRITE_BYTES = 200_000;
-const BROWSER_RUN_TIMEOUT_MS = 180_000;
+/** Time for one browser run: all checks run together, and their number grows with every change. */
+const browserRunTimeout = (checks: number) => Math.min(600_000, Math.max(180_000, checks * 4_000));
 const EVIDENCE_FILE = `${RESERVED_DIR}/browser.jsonl`;
 const ATTEMPTS_FILE = `${RESERVED_DIR}/attempts.json`;
 const MAX_REMEMBERED_ATTEMPTS = 3;
@@ -535,7 +581,10 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   const appDir = path.join(workspaceDir, "app");
 
   // ---- QA preflight: stage the verified build, then replay Dev's own verification ----------
-  const spec = loadSpec(params.specTaskId);
+  const spec = loadFullSpec(params.specTaskId);
+  const change = loadChange(params.specTaskId);
+  const baseBuildDir = change ? workspaceDirFor("development", change.baseTaskId) : null;
+  let hasPreviousTests = false;
   let checklist: Checklist | null = null;
   let browserImage: string | null = null;
   let browserRequired = false;
@@ -543,6 +592,14 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   let devVerification: VerificationRecord | null = null;
   let baseline: CodingLoopResult["baseline"];
   let baselineLine = "";
+
+  if (!isQa && change) startFromBuild(change.baseTaskId, workspaceDir);
+  /** The new version will start on a database the deployed version has filled. */
+  const updatesDatabase = (newDir: string): boolean =>
+    baseBuildDir !== null &&
+    fs.existsSync(baseBuildDir) &&
+    readServices(baseBuildDir).includes("postgres") &&
+    readServices(newDir).includes("postgres");
 
   if (isQa) {
     // Throws WorkspaceNotFoundError (non-retryable, lists what exists) rather than testing nothing.
@@ -610,7 +667,46 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
       `\n\n## Runtime baseline (already done)\nThe runtime replayed Dev's verification \`${devVerification.command}\` on a clean copy: ` +
       `exit 0, ${baseTests} tests executed. Your job is independent acceptance testing against the requirements.`;
 
-    if (params.browserImage) await prepareBrowser(params.browserImage);
+    if (change && params.previousTestsDir && fs.existsSync(params.previousTestsDir)) {
+      const testsDir = path.join(workspaceDir, "tests");
+      if (walkFiles(testsDir, testsDir, { limit: 1 }).length === 0) copyWorkspace(params.previousTestsDir, testsDir);
+      hasPreviousTests = true;
+    }
+    if (baseBuildDir && updatesDatabase(appDir)) {
+      copyWorkspace(baseBuildDir, path.join(workspaceDir, BASE_DIR), { includeNodeModules: true });
+    }
+
+    if (params.browserImage) {
+      await prepareBrowser(params.browserImage);
+      const updateError = browserImage && updatesDatabase(appDir) ? await tryUpdate(browserImage) : null;
+      if (updateError) {
+        return emptyResult({
+          defect: true,
+          failureKind: "update_failed",
+          summary:
+            `The new version does not start on a database that was created by the deployed version, so it cannot be deployed. ` +
+            `The runtime started the deployed build, stopped it, and started the new build on the same database.\n\n${updateError}`,
+          verification: devVerification,
+          baseline,
+          notes,
+        });
+      }
+    }
+  }
+
+  /** Why the new build does not start on the deployed version's database; null when it does. */
+  async function tryUpdate(image: string): Promise<string | null> {
+    const res = await runSandbox({
+      department: params.department,
+      taskId: params.taskId,
+      spec: { command: "node /node_modules/qa-browser/probe.js --update", image, allowNetwork: false, readOnlyApp: true, services: ["postgres"] },
+    });
+    const line = res.fullOutput.match(/^QA_PROBE (\{.*\})$/m)?.[1];
+    const probe = line ? (JSON.parse(line) as { started: boolean; previousStarted?: boolean; error?: string }) : null;
+    if (probe?.started) return null;
+    if (probe?.previousStarted) return probe.error ?? "(no log)";
+    notes.push(`The deployed version could not be started in the sandbox, so the update of its data was not tried: ${probe?.error ?? res.fullOutput.slice(-500)}`);
+    return null;
   }
 
   /** Get the browser image, then see whether the build starts and serves a web page. */
@@ -661,8 +757,14 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   }
 
   if (spec) {
-    checklist = await ensureChecklist({ devTaskId: String(params.specTaskId), spec, ask });
-    if (checklist.fallback) notes.push("The specification could not be split into checks; one check per requirement is used.");
+    checklist = await ensureChecklist({ devTaskId: String(params.specTaskId), spec, upgrade: updatesDatabase(isQa ? appDir : workspaceDir), ask });
+    if (checklist.fallback) {
+      notes.push(
+        change
+          ? "The change request could not be split into checks; one check covers all of it."
+          : "The specification could not be split into checks; one check per requirement is used."
+      );
+    }
     if (checklist.checks.length === 0) checklist = null;
   }
 
@@ -671,8 +773,10 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
   const protocol = isQa
     ? QA_PROTOCOL + (checklist ? QA_CHECKLIST_PROTOCOL : "") +
       browserLine +
-      (browserImage && readServices(appDir).includes("postgres") ? QA_DATABASE_PROTOCOL : "")
-    : DEV_PROTOCOL + (checklist ? DEV_CHECKLIST_PROTOCOL : "");
+      (browserImage && readServices(appDir).includes("postgres") ? QA_DATABASE_PROTOCOL : "") +
+      (change ? qaChangeProtocol(change.appName, (checklist?.retired ?? []).map((c) => c.id), hasPreviousTests) : "") +
+      (browserImage && updatesDatabase(appDir) ? QA_UPGRADE_PROTOCOL : "")
+    : DEV_PROTOCOL + (checklist ? DEV_CHECKLIST_PROTOCOL : "") + (change ? devChangeProtocol(change.appName) : "");
   const earlierAttempts = readAttempts(workspaceDir);
   const specSection = spec
     ? `\n\n---\n## Full specification\nIt is the source of truth; summaries of it elsewhere may be incomplete.\n\n${specForPrompt(spec)}` +
@@ -842,7 +946,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
           const res = await runSandbox({
             department: params.department,
             taskId: params.taskId,
-            ...(useBrowser ? { timeoutMs: BROWSER_RUN_TIMEOUT_MS } : {}),
+            ...(useBrowser ? { timeoutMs: browserRunTimeout(checklist?.checks.length ?? 0) } : {}),
             spec: {
               command,
               image: useBrowser ? (browserImage ?? undefined) : requestedImage,
@@ -913,6 +1017,20 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     }
   }
 
+  let refusedUnchanged = false;
+  /** A change starts from a build that already passes, so passing tests alone do not show that it was made. */
+  function changeProblems(): string[] {
+    if (!baseBuildDir || !fs.existsSync(baseBuildDir)) return [];
+    const problems = changedMigrations(baseBuildDir, workspaceDir).map(
+      (rel) => `${rel} was already applied to the deployed database: restore it exactly (the original is in the deployed build) and put the change in a new migration`
+    );
+    if (!refusedUnchanged && hashTree(workspaceDir) === hashTree(baseBuildDir)) {
+      refusedUnchanged = true;
+      problems.push("the code is still identical to the deployed version, so the change has not been made");
+    }
+    return problems;
+  }
+
   let refusedPartialFail = false;
   let testReviews = 0;
 
@@ -965,6 +1083,7 @@ export async function runCodingLoop(params: CodingLoopParams): Promise<CodingLoo
     if (!isQa) {
       const problems = verificationProblems(lastRun, dirty, minTests);
       if (params.requireDeployable) problems.push(...deployabilityProblems(workspaceDir));
+      problems.push(...changeProblems());
       if (problems.length > 0 || !lastRun) {
         return { result: { error: `Cannot finish yet: ${problems.join("; ")}.` } };
       }
