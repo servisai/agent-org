@@ -365,7 +365,7 @@ export function deployabilityProblems(dir: string): string[] {
 }
 
 function startProblems(dir: string): string[] {
-  if (["Dockerfile", "docker-compose.yml"].some((f) => fs.existsSync(path.join(dir, f)))) return [];
+  if (fs.existsSync(path.join(dir, "Dockerfile"))) return [];
   const pkgFile = path.join(dir, "package.json");
   if (!fs.existsSync(pkgFile)) {
     return ["the build cannot be deployed: add a package.json with a `start` script (or a Dockerfile) in the workspace root"];
