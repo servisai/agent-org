@@ -6,7 +6,8 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import test from "node:test";
 import { promisify } from "node:util";
-import { choosePort, gitRemoteEnv, pickDeploySource, runRemoteGit } from "./deploy.js";
+import { choosePort, pickDeploySource } from "./deploy.js";
+import { gitRemoteEnv, runRemoteGit } from "./gitRemote.js";
 import { followUpJobId } from "./jobIds.js";
 import { redactSecrets } from "./redact.js";
 

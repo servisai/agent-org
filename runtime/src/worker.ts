@@ -2,6 +2,7 @@ import path from "node:path";
 import { App } from "@slack/bolt";
 import { Job, UnrecoverableError, Worker } from "bullmq";
 import { addHumanMessage, loadSpec, saveSpec, specForPrompt, specFromPmOutput } from "./acceptance.js";
+import { describeSave, recordQaPass, saveQaPassedVersion } from "./appRepo.js";
 import { buildDailyReport } from "./board.js";
 import {
   loadDepartmentContext,
@@ -965,6 +966,15 @@ async function handleCodingTask(args: {
       currentTask.root_task_id,
       `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\`). Handing back to *product-management* for Release Readiness Gate...`
     );
+    if (devTaskId && loopRes.verification) {
+      recordQaPass(devTaskId, {
+        appName: dynamicAppName,
+        treeHash: loopRes.verification.treeHash,
+        subject: devTask?.summary ?? "",
+      });
+      const saved = await saveQaPassedVersion(devTaskId);
+      if (saved) await postThread(currentTask.root_channel_id, currentTask.root_task_id, describeSave(saved));
+    }
     const spec = loadSpec(devTaskId);
     await agentQueue.add(
       "lead-task",
@@ -1020,7 +1030,7 @@ async function afterDevPassed(args: {
     currentTask?.summary ?? `app-${payload.taskId}`,
     `app-${payload.taskId}`
   );
-  if (ENV.gitToken || ENV.targetRepoUrl) {
+  if (ENV.targetRepoUrl) {
     const prRes = await commitDevSandboxToPr({
       appName,
       taskId: payload.taskId,
@@ -1459,7 +1469,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         });
 
         // Commit Dev's verified sandbox code to a feature branch & PR immediately
-        if (payload.department === "development" && (ENV.gitToken || ENV.targetRepoUrl)) {
+        if (payload.department === "development" && ENV.targetRepoUrl) {
           const devTask = await getTask(payload.taskId);
           const appName = (devTask?.summary ?? `app-${payload.taskId}`)
             .toLowerCase()
