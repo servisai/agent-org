@@ -28,6 +28,22 @@ flowchart LR
 2. On **Approve** for `deploy_uat` (`"mode": "greenfield"`), `runtime/src/deploy.ts` copies the workspace to `deployments/<app>/<env>/` and starts a persistent stack (`docker-compose -p uat-<app> up -d --build`).
 3. QA and business users test the live LAN/staging URL; once approved, `promote_prod` deploys the same verified artifact to Prod.
 
+#### A private repository per app
+Each organization runs its own installation and sets its own GitHub account in `.env` on the worker host. There is no default account; until both values are set, the PM thread says that the version is not in a Git repository.
+
+```env
+GIT_PROVIDER=github
+GIT_ORG=your-org             # the account name only
+GIT_TOKEN=github_pat_...
+TARGET_REPO_URL=             # must be empty: with a target repo, all work goes there instead
+```
+
+- **Token:** a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with your organization as resource owner, access to **all repositories** (the app repos do not exist yet), and the repository permissions `Administration: Read & write` (to create repos) and `Contents: Read & write`. An organization owner may have to approve it. Restart the worker after changing `.env`.
+- **What happens:** when QA passes, the runtime creates `<GIT_ORG>/<app name>` if needed (always private), commits exactly the build QA tested to the default branch and posts the link in the PM thread. If that fails, the release continues and the save is tried again when the version is deployed.
+- **Apps that are already deployed:** run `cd runtime && npm run save-apps` once (or `npm run save-apps -- <app name>`). The deployed version becomes the first commit. It also happens by itself the first time a change to such an app passes QA.
+- **Your own commits are never overwritten.** If someone changed the default branch, the next version goes to a branch `factory/version-...` for you to merge. The factory does not read changes from the repo, so later builds do not contain them unless you ask for them in Slack as well.
+- **Secrets stay out.** `.env` files, key files and CI workflows in a build are left out and listed in the message. If a file contains a known password or token of the installation, or something that looks like one, the version is not saved and the message names the file. Database passwords are only in `deployments/<app>/<env>.env`.
+
 ### Brownfield (Existing Enterprise Repos & CI/CD)
 `agent-org` integrates with your existing Git repo (`github`, `gitlab`, `bitbucket`, or `generic`) and CI/CD pipeline instead of replacing them.
 
