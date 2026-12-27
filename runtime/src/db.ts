@@ -133,6 +133,31 @@ export async function resolveApprovalGate(params: {
   return res.rows[0] ?? null;
 }
 
+/**
+ * Whether another deployment of the same app and environment was approved after the one this retry
+ * gate repeats. Retrying then would put the older build over the newer one.
+ */
+export async function isRetryOutdated(retryGateId: number): Promise<boolean> {
+  const appName = (alias: string) =>
+    `regexp_replace(lower(${alias}.payload->'spec'->>'appName'), '[^a-z0-9-]', '-', 'g')`;
+  const res = await db.query(
+    `
+    SELECT 1
+    FROM approval_gates retry
+    JOIN approval_gates failed ON failed.id = (retry.payload->>'retryOfGateId')::int
+    JOIN approval_gates newer ON newer.action_category = retry.action_category
+      AND newer.status = 'approved'
+      AND newer.id NOT IN (retry.id, failed.id)
+      AND newer.decided_at > failed.decided_at
+      AND ${appName("newer")} = ${appName("retry")}
+    WHERE retry.id = $1
+    LIMIT 1
+    `,
+    [retryGateId]
+  );
+  return res.rows.length > 0;
+}
+
 export type BoardStatus = "backlog" | "in_progress" | "review" | "done" | "blocked";
 
 export interface BoardItem {
