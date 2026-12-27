@@ -6,6 +6,7 @@
   "scripts": {
     "dev:slack": "tsx watch src/index.ts",
     "dev:worker": "tsx watch src/worker.ts",
+    "save-apps": "tsx src/saveApps.ts",
     "dev:scheduler": "tsx watch src/scheduler.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",

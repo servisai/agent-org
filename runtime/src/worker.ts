@@ -12,6 +12,7 @@ import {
   specFromPmOutput,
   storedChecklist,
 } from "./acceptance.js";
+import { describeSave, recordQaPass, saveQaPassedVersion } from "./appRepo.js";
 import { buildDailyReport } from "./board.js";
 import {
   loadDepartmentContext,
@@ -1014,6 +1015,15 @@ async function handleCodingTask(args: {
       currentTask.root_task_id,
       `:checkered_flag: *QA Passed* (\`task:${payload.taskId}\`). Handing back to *product-management* for Release Readiness Gate...`
     );
+    if (devTaskId && loopRes.verification) {
+      recordQaPass(devTaskId, {
+        appName: dynamicAppName,
+        treeHash: loopRes.verification.treeHash,
+        subject: (await getTask(devTaskId))?.summary ?? "",
+      });
+      const saved = await saveQaPassedVersion(devTaskId);
+      if (saved) await postThread(currentTask.root_channel_id, currentTask.root_task_id, describeSave(saved));
+    }
     const spec = loadFullSpec(devTaskId);
     const isChange = loadChange(devTaskId) !== null;
     await agentQueue.add(
@@ -1066,7 +1076,7 @@ async function afterDevPassed(args: {
     }
   }
 
-  if (ENV.gitToken || ENV.targetRepoUrl) {
+  if (ENV.targetRepoUrl) {
     const appName = await resolveAppName(payload.taskId);
     const prRes = await commitDevSandboxToPr({
       appName,
@@ -1544,7 +1554,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
         });
 
         // Commit Dev's verified sandbox code to a feature branch & PR immediately
-        if (payload.department === "development" && (ENV.gitToken || ENV.targetRepoUrl)) {
+        if (payload.department === "development" && ENV.targetRepoUrl) {
           const devTask = await getTask(payload.taskId);
           const appName = (devTask?.summary ?? `app-${payload.taskId}`)
             .toLowerCase()
