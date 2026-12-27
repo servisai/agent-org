@@ -1,8 +1,9 @@
-import { App } from "@slack/bolt";
+import { App, type types } from "@slack/bolt";
 import { startArtifactsServer } from "./artifactsServer.js";
 import { syncBoardMarkdown } from "./board.js";
 import { ENV, loadDepartments } from "./config.js";
-import { resolveApprovalGate, resetTaskAttempt, updateBoardItemStatus, upsertTask } from "./db.js";
+import { isRetryOutdated, resolveApprovalGate, resetTaskAttempt, updateBoardItemStatus, upsertTask } from "./db.js";
+import { RETRY_ACTION, withoutButton } from "./deployRetry.js";
 import { agentQueue } from "./queue.js";
 
 const departments = loadDepartments();
@@ -140,6 +141,54 @@ app.action(/^gate_(approve|reject):(\d+)$/, async ({ action, ack, body, client }
           },
         },
       ],
+    });
+  }
+});
+
+// Repeat a deployment that failed after it was approved: same build, same details, no agents involved
+app.action(RETRY_ACTION, async ({ action, ack, body, client }) => {
+  await ack();
+  if (action.type !== "button" || !("action_id" in action)) return;
+  if (body.type !== "block_actions" || !body.channel?.id) return;
+  const gateId = Number(action.action_id.match(RETRY_ACTION)?.[1]);
+  const channelId = body.channel.id;
+
+  const outdated = await isRetryOutdated(gateId);
+  // Only the first click gets the gate, so a double click cannot start two deployments
+  const gate = await resolveApprovalGate({
+    gateId,
+    status: outdated ? "rejected" : "approved",
+    decidedBy: body.user.id,
+  });
+  if (!gate) return;
+
+  if (!outdated) {
+    const department = String(gate.payload.department);
+    await upsertTask({ taskId: gate.task_id, department, channelId, status: "running" });
+    await agentQueue.add(
+      "execute-approved-action",
+      {
+        kind: "execute-approved-action",
+        taskId: gate.task_id,
+        department,
+        channelId,
+        gateId,
+        actionCategory: gate.action_category,
+        payload: gate.payload,
+      },
+      { jobId: `gate-${gateId}` }
+    );
+  }
+
+  if (body.message) {
+    const note = outdated
+      ? ":no_entry_sign: Not retried: a newer deployment of this app was approved after this one."
+      : `:arrows_counterclockwise: Retry started by <@${body.user.id}> (gate #${gateId}). The result will be posted in this thread.`;
+    await client.chat.update({
+      channel: channelId,
+      ts: body.message.ts,
+      text: note,
+      blocks: withoutButton((body.message.blocks ?? []) as types.KnownBlock[], note),
     });
   }
 });

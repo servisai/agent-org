@@ -27,6 +27,7 @@ import {
   upsertTask,
 } from "./db.js";
 import { commitDevSandboxToPr, DeploySpec, pickDeploySource, runDeploy } from "./deploy.js";
+import { assertSameBuild, retryBlocks, retryGateFor } from "./deployRetry.js";
 import { getTicketProvider } from "./integrations/tickets.js";
 import { getWikiProvider } from "./integrations/wiki.js";
 import {
@@ -1526,6 +1527,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
   if (payload.actionCategory === "deploy_uat" || payload.actionCategory === "promote_prod") {
     const spec = payload.payload.spec as DeploySpec | undefined;
     if (spec?.appName) {
+      assertSameBuild(payload);
       const res = await runDeploy({ taskId: payload.taskId, spec });
       if (payload.channelId) {
         await postThread(
@@ -1590,6 +1592,20 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
   }
 }
 
+/** Offer to repeat a failed deployment; returns false when the plain failure message should be posted. */
+async function postRetryPrompt(job: ApprovedActionPayload, err: Error, text: string): Promise<boolean> {
+  const gate = retryGateFor(job, err);
+  if (!gate) return false;
+  const gateId = await createApprovalGate({ taskId: job.taskId, ...gate });
+  await slack.chat.postMessage({
+    channel: job.channelId,
+    thread_ts: job.taskId,
+    text,
+    blocks: retryBlocks(gateId, text),
+  });
+  return true;
+}
+
 async function handleDailyReport(payload: DailyReportPayload) {
   const report = await buildDailyReport(payload.department);
   const logPath = writeLogbookEntry({
@@ -1648,11 +1664,14 @@ worker.on("failed", async (job, err) => {
           err instanceof WorkspaceNotFoundError ||
           err instanceof BuildIntegrityError)
       ) {
-        await postThread(
-          job.data.channelId,
-          job.data.taskId,
-          `:x: Task failed after ${job.attemptsMade} attempt(s): ${redactSecrets(err.message).slice(0, 2000)}`
-        ).catch(() => {});
+        const text = `:x: Task failed after ${job.attemptsMade} attempt(s): ${redactSecrets(err.message).slice(0, 2000)}`;
+        const offered =
+          job.data.kind === "execute-approved-action" &&
+          (await postRetryPrompt(job.data, err, text).catch((e) => {
+            console.error("Could not offer a deployment retry:", e);
+            return false;
+          }));
+        if (!offered) await postThread(job.data.channelId, job.data.taskId, text).catch(() => {});
       }
     }
   }
