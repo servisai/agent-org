@@ -85,4 +85,5 @@ The worker pulls jobs from Redis/BullMQ, runs `g-brain` context loading, Dev ↔
 - **Every fix round reaches QA**, even if Dev changed nothing. An unchanged build that was already tested is reported in the thread, not skipped silently.
 - **UAT deploys the build QA passed.** Each app and environment keeps its own port, starting at 4100. A deployment only counts as ready once the app answers; otherwise its log is posted.
 - **Apps can have a PostgreSQL database.** A build declares it in `factory.json` (`{"services": ["postgres"]}`) and reads `DATABASE_URL`. Every sandbox command gets an empty, offline database; in QA every opened app gets its own. In UAT and production each app has its own database container and volume, so data survives redeployments. The credentials are in `deployments/<app>/<env>.env`. Apps never get the factory's own database.
+- **The runtime owns the deployment.** Greenfield apps always run with the generated `docker-compose.yml`; Compose files in a build are not used.
 - Tests: `cd runtime && npm test` (no Docker, Redis or Slack needed).

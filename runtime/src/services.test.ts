@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import YAML from "yaml";
-import { removeStaleFiles, waitUntilAnswering } from "./deploy.js";
+import { removeStaleFiles, waitUntilAnswering, writeStack } from "./deploy.js";
 import { buildDockerArgs } from "./sandbox.js";
 import { composeFor, ensureDatabaseEnvFile, readServices, sandboxPostgresArgs } from "./services.js";
 import { deployabilityProblems } from "./workspaces.js";
@@ -59,6 +59,20 @@ test("composeFor: a database only when declared, private to the app, with a last
   assert.equal(full.services.db.ports, undefined);
   assert.deepEqual(full.services.db.volumes, ["dbdata:/var/lib/postgresql/data"]);
   assert.ok("dbdata" in full.volumes);
+});
+
+test("writeStack: replaces a Compose file that came with the build", () => {
+  const dir = path.join(dirWith({ "uat/factory.json": '{"services":["postgres"]}' }), "uat");
+  fs.writeFileSync(path.join(dir, "docker-compose.yml"), 'services:\n  db:\n    ports: ["5432:5432"]\n');
+  writeStack({ deployDir: dir, env: "uat", port: 4105 });
+  const stack = YAML.parse(fs.readFileSync(path.join(dir, "docker-compose.yml"), "utf-8"));
+  assert.equal(stack.services.db.ports, undefined);
+  assert.deepEqual(stack.services.app.ports, ["4105:4105"]);
+  assert.ok(fs.existsSync(path.join(dir, "..", "uat.env")));
+});
+
+test("deployabilityProblems: a Compose file alone cannot be deployed", () => {
+  assert.match(deployabilityProblems(dirWith({ "docker-compose.yml": "services: {}" })).join(), /cannot be deployed/);
 });
 
 test("ensureDatabaseEnvFile: a redeployment keeps the password, other apps get their own", () => {

@@ -183,6 +183,27 @@ export function removeStaleFiles(sourceDir: string, deployDir: string, listFile:
   fs.writeFileSync(listFile, JSON.stringify(shipped), "utf-8");
 }
 
+const COMPOSE_FILE = "docker-compose.yml";
+
+/** Names the file, because Compose would otherwise prefer or merge compose.yaml and override files of the app. */
+const composeArgs = (projectName: string) => ["-p", projectName, "-f", COMPOSE_FILE];
+
+/**
+ * The stack is always the runtime's own. A Compose file that came with the build is replaced: its
+ * ports clash with other apps and the factory, and it brings its own passwords and database.
+ */
+export function writeStack(p: { deployDir: string; env: "uat" | "prod"; port: number }): void {
+  const services = readServices(p.deployDir);
+  // Next to the build folder, so the password is not copied into the app's image
+  const envFile = path.resolve(p.deployDir, "..", `${p.env}.env`);
+  if (services.includes("postgres")) ensureDatabaseEnvFile(envFile);
+  fs.writeFileSync(
+    path.join(p.deployDir, COMPOSE_FILE),
+    `${GENERATED_MARK}\n${composeFor({ port: p.port, services, envFile: `../${path.basename(envFile)}` })}`,
+    "utf-8"
+  );
+}
+
 /** "Started" is not "working": a failing migration, for example, only shows after the start. */
 export async function waitUntilAnswering(p: {
   port: number;
@@ -199,7 +220,7 @@ export async function waitUntilAnswering(p: {
       await new Promise((r) => setTimeout(r, 500));
     }
   }
-  const logs = await execFileAsync("docker-compose", ["-p", p.projectName, "logs", "--no-color", "--tail", "30", "app"], {
+  const logs = await execFileAsync("docker-compose", [...composeArgs(p.projectName), "logs", "--no-color", "--tail", "30", "app"], {
     cwd: p.deployDir,
     timeout: 30_000,
   }).then(
@@ -236,7 +257,6 @@ async function deployGreenfield(params: {
     stageFiles(deployDir, params.files);
   }
 
-  const composeFile = path.join(deployDir, "docker-compose.yml");
   const dockerfile = path.join(deployDir, "Dockerfile");
   const pkgFile = path.join(deployDir, "package.json");
 
@@ -248,33 +268,20 @@ async function deployGreenfield(params: {
     );
   }
 
-  const generatedCompose = isGeneratedOrMissing(composeFile);
-  if (generatedCompose) {
-    if (fs.existsSync(dockerfile)) {
-      const services = readServices(deployDir);
-      // Next to the build folder, so the password is not copied into the app's image
-      const envFile = path.resolve(deployDir, "..", `${params.env}.env`);
-      if (services.includes("postgres")) ensureDatabaseEnvFile(envFile);
-      fs.writeFileSync(
-        composeFile,
-        `${GENERATED_MARK}\n${composeFor({ port: params.port, services, envFile: `../${path.basename(envFile)}` })}`,
-        "utf-8"
-      );
-    } else {
-      throw new Error(
-        `Cannot deploy ${params.appName}: the build has no package.json, Dockerfile or docker-compose.yml. Ask Development to add a package.json with a start script.`
-      );
-    }
+  if (!fs.existsSync(dockerfile)) {
+    throw new Error(
+      `Cannot deploy ${params.appName}: the build has no package.json or Dockerfile. Ask Development to add a package.json with a start script.`
+    );
   }
+  writeStack({ deployDir, env: params.env, port: params.port });
 
   const projectName = `${params.env}-${params.appName}`;
-  await execFileAsync("docker-compose", ["-p", projectName, "up", "-d", "--build"], {
+  await execFileAsync("docker-compose", [...composeArgs(projectName), "up", "-d", "--build", "--remove-orphans"], {
     cwd: deployDir,
     timeout: DEPLOY_TIMEOUT_MS,
     maxBuffer: 16 * 1024 * 1024,
   });
-  // An app with its own compose file may use other ports, so only generated stacks can be checked
-  if (generatedCompose) await waitUntilAnswering({ port: params.port, projectName, deployDir });
+  await waitUntilAnswering({ port: params.port, projectName, deployDir });
 
   const url = `http://${getHostLanIp()}:${params.port}`;
 

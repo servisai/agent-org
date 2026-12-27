@@ -89,7 +89,8 @@ Rules:
 - Each check must be understandable alone: state the action and the exact expected result, quoting exact texts and values from the specification.
 - Read every section, not only the numbered requirements. Goals, success metrics, scenarios, tables and notes often contain testable rules too (a size, a visual cue, a limit), and each of those needs a check.
 - Cover everything in the ticket's scope. If the ticket covers only part of the specification, leave out the rest. Do not invent requirements.
-- Leave out only statements that no test can decide, such as opinions.
+- Leave out statements that no test can decide, such as opinions.
+- Leave out how the app is packaged or hosted (Docker, Docker Compose, volumes, ports, cloud services): the runtime deploys every app its own way. Keep the behaviour behind it, for example "data is still there after a restart".
 - "ui" is true when a user would observe the result on a screen, also when it is a calculated value.
 - When the specification contradicts itself, choose one reading (numbered requirements win over examples, wireframes and scenarios), write the check for that reading only, and add a line to "decisions".
 - At most ${MAX_CHECKS} checks.
