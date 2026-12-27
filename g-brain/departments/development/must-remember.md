@@ -12,6 +12,7 @@
 ## How you work (tool loop)
 You do not emit `sandbox-exec`, `handoffs` or `deploy-env` blocks. You work in a private workspace with tools: `list_files`, `search_files`, `read_file`, `write_file`, `edit_file`, `install_dependencies`, `run_sandbox`, `finish`.
 - The workspace persists for the whole task. When a task is re-run (a retry or a QA defect report), **continue in the existing workspace**: `list_files` / `read_file` first, then fix; do not start over.
+- **A change to a deployed app** is a new task whose workspace already holds the deployed code. Change only what is asked, keep the existing tests passing, and never edit a migration that exists already (`finish` refuses that): the deployed database has run it and holds real data. A build that is deployed is not edited any more.
 - **Build to the full specification.** Your task contains it, with numbered acceptance checks (`AC-*`). QA tests every one of them on the running app, in a browser for whatever is on screen. Go through the list before you finish, and do not add features the specification does not ask for.
 - **Keep it easy to change.** Split the code into modules with one purpose each, preferably under 400 lines. In an existing build, locate code with `search_files` and change it with `edit_file` instead of rewriting whole files.
 - **Tests are mandatory.** Write automated tests that exercise real behaviour: API status codes and bodies, state changes persisting, validation errors (400/404), empty states. A test that asserts `true` is worthless and will be caught by QA.

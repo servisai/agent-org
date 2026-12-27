@@ -1,7 +1,17 @@
 import path from "node:path";
 import { App } from "@slack/bolt";
 import { Job, UnrecoverableError, Worker } from "bullmq";
-import { addHumanMessage, loadSpec, saveSpec, specForPrompt, specFromPmOutput } from "./acceptance.js";
+import {
+  addHumanMessage,
+  loadChange,
+  loadFullSpec,
+  loadSpec,
+  saveApp,
+  saveSpec,
+  specForPrompt,
+  specFromPmOutput,
+  storedChecklist,
+} from "./acceptance.js";
 import { describeSave, recordQaPass, saveQaPassedVersion } from "./appRepo.js";
 import { buildDailyReport } from "./board.js";
 import {
@@ -16,13 +26,17 @@ import { billedTokens, estimateUsd, TokenUsage } from "./pricing.js";
 import { DepartmentConfig, ENV, getArtifactsBaseUrl, loadDepartments } from "./config.js";
 import {
   createApprovalGate,
+  findPassedQaTask,
   getDailyTokenSummary,
   getOrgCostBreakdown,
   getTask,
   incrementTaskAttempt,
   listBoardItems,
+  listDevHandoffGates,
   listDevTasksForRoot,
   listEnvironments,
+  markGateDeployed,
+  recordDispatch,
   recordTokenUsage,
   resetTaskAttempt,
   upsertTask,
@@ -44,6 +58,20 @@ import {
 import { followUpJobId } from "./jobIds.js";
 import { ensureQaBrowserImage } from "./qaBrowser.js";
 import { redactSecrets } from "./redact.js";
+import {
+  appsOfThread,
+  assertUsableBase,
+  assignApps,
+  currentRelease,
+  deployConflict,
+  HandoffItem,
+  loadReleases,
+  oneAtATime,
+  otherAppsContext,
+  pmThreadContext,
+  resolveAppName,
+  undeliveredHandoff,
+} from "./releases.js";
 import { runInDockerSandbox, SandboxSpec } from "./sandbox.js";
 import {
   BuildIntegrityError,
@@ -52,13 +80,6 @@ import {
   workspaceDirFor,
 } from "./workspaces.js";
 import { resolveSlackChannelId } from "./slackChannels.js";
-
-interface HandoffItem {
-  department: string;
-  priority?: "p0" | "p1" | "p2";
-  title: string;
-  prompt: string;
-}
 
 const departments = loadDepartments();
 const slack = new App({
@@ -445,6 +466,9 @@ async function finalizeTask(params: {
       // Enforce PM -> Dev -> QA state machine: PM cannot skip Dev to spawn QA directly
       if (params.dept.name === "product-management") {
         handoffs = handoffs.filter((h) => h.department !== "qa-testing");
+        const assigned = assignApps(handoffs, appsOfThread(await loadReleases(), params.taskId));
+        if (assigned.error) throw new Error(assigned.error);
+        handoffs = assigned.items;
       }
       if (handoffs.length > 0) {
         const listText = handoffs
@@ -455,7 +479,18 @@ async function finalizeTask(params: {
           `\n\n:arrow_right: *Proposed Downstream Handoffs*\n${listText}`;
       }
     } catch (err) {
-      slackText += `\n\n:warning: *Malformed \`handoffs\` JSON ignored*: ${err instanceof Error ? err.message : String(err)}`;
+      slackText += `\n\n:warning: *\`handoffs\` block ignored*: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  const changedApps = [...new Set(handoffs.flatMap((h) => h.changeOf ?? []))];
+  if (changedApps.length > 0) {
+    slackText +=
+      `\n\n:pencil2: *Change to ${changedApps.map((a) => `\`${a}\``).join(", ")}*: Development continues from the deployed version. ` +
+      "The name, address and stored data stay the same.";
+    if (undeliveredHandoff(await listDevHandoffGates(params.taskId), await loadReleases())?.status === "approved") {
+      slackText +=
+        "\n:warning: An earlier change from this thread is not deployed yet, and this one does not build on it. Once one of the two is deployed, the other can no longer be. Check that this ticket contains everything you want, or deploy the earlier change first.";
     }
   }
 
@@ -492,11 +527,6 @@ async function finalizeTask(params: {
     try {
       const parsed = JSON.parse(deployMatch[1].trim()) as Partial<DeploySpec>;
       if (parsed.env === "uat" || parsed.env === "prod") {
-        const fallbackName = params.userText
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "")
-          .slice(0, 32) || `app-${params.taskId}`;
         const source = pickDeploySource({
           releaseSourceTaskId: params.releaseSourceTaskId,
           requested: parsed.sourceTaskId,
@@ -504,7 +534,8 @@ async function finalizeTask(params: {
         });
         if (source.error) throw new Error(source.error);
         deploySpec = {
-          appName: parsed.appName || fallbackName,
+          // Decided by the runtime: another name would be another app, with an empty database
+          appName: await resolveAppName(source.taskId ?? params.taskId),
           env: parsed.env,
           mode: parsed.mode,
           port: parsed.port,
@@ -607,14 +638,17 @@ async function finalizeTask(params: {
     const gateId = await createApprovalGate({
       taskId: params.taskId,
       actionCategory: category,
-      payload: { department: params.dept.name, spec: deploySpec },
+      payload: { department: params.dept.name, spec: deploySpec, tracked: true },
     });
+    const isUpdate = Boolean(currentRelease(await loadReleases(), deploySpec.appName, deploySpec.env));
     await postApprovalPrompt({
       channelId: params.channelId,
       threadTs: params.taskId,
       gateId,
       category,
-      preview: `Deploy \`${deploySpec.appName}\` to *${deploySpec.env.toUpperCase()}* (${deploySpec.mode ?? "greenfield"})`,
+      preview:
+        `Deploy \`${deploySpec.appName}\` to *${deploySpec.env.toUpperCase()}* (${deploySpec.mode ?? "greenfield"})` +
+        (isUpdate ? "\nThis updates the running app. Its address and stored data stay the same." : ""),
     });
   }
 
@@ -683,16 +717,6 @@ async function finalizeTask(params: {
 const MAX_CODING_ATTEMPTS = 3;
 const MAX_QA_DEFECT_ROUNDS = 2;
 const RETRY_MARKER = "\n\n[RETRY CONTEXT]";
-
-function slugName(text: string, fallback: string, max = 40): string {
-  return (
-    text
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, max) || fallback
-  );
-}
 
 /** Fix rounds are counted per Development ticket, so sibling tickets do not use up each other's. */
 const qaRoundsKey = (devTaskId: string) => `qa-defect-rounds:${devTaskId}`;
@@ -766,6 +790,26 @@ async function routeQaDefect(args: {
   );
 }
 
+async function stopCoding(p: {
+  payload: LeadTaskPayload;
+  ticketProvider: ReturnType<typeof getTicketProvider>;
+  status: "blocked" | "done";
+}): Promise<void> {
+  const { taskId, department, channelId } = p.payload;
+  await p.ticketProvider.updateStatus({ department, taskId, status: p.status });
+  await upsertTask({ taskId, department, channelId, status: p.status });
+}
+
+/** Link to a task's Slack thread, or undefined when Slack does not give one. */
+async function threadLink(taskId: string): Promise<string | undefined> {
+  const task = await getTask(taskId);
+  if (!task) return undefined;
+  return slack.chat
+    .getPermalink({ channel: task.channel_id, message_ts: taskId })
+    .then((r) => r.permalink)
+    .catch(() => undefined);
+}
+
 async function handleCodingTask(args: {
   payload: LeadTaskPayload;
   dept: DepartmentConfig;
@@ -778,6 +822,20 @@ async function handleCodingTask(args: {
   const department = payload.department as "development" | "qa-testing";
   const currentTask = await getTask(payload.taskId);
   const specTaskId = isQa ? (currentTask?.source_task_id ?? null) : payload.taskId;
+  if (!isQa) {
+    const live = (await loadReleases()).find((r) => r.sourceTaskId === payload.taskId);
+    if (live) {
+      // Later versions start from this build and retries repeat it, so it stays as it was released
+      const link = await threadLink(live.threadId);
+      await stopCoding({ payload, ticketProvider, status: "done" });
+      await postThread(
+        payload.channelId,
+        payload.taskId,
+        `:lock: This build is deployed as \`${live.appName}\`, so it is not changed any more. Post what should change in its Product Management thread${link ? `: ${link}` : "."}\nDevelopment then continues from this version in a new thread.`
+      );
+      return;
+    }
+  }
   // Requests typed in the Development channel, and later replies in a Development thread
   if (!isQa && !/^(system|handoff):/.test(payload.requestedBy)) addHumanMessage(payload.taskId, payload.userText);
 
@@ -793,6 +851,9 @@ async function handleCodingTask(args: {
   // Text written by a model or human is only a fallback hint; the task graph is authoritative.
   const hintMatch = isQa ? payload.userText.match(/development\/[a-zA-Z0-9._-]+/) : null;
 
+  const change = loadChange(specTaskId);
+  const previousQa = isQa && change ? await findPassedQaTask(change.baseTaskId) : null;
+
   let loopRes: CodingLoopResult;
   try {
     loopRes = await runCodingLoop({
@@ -804,6 +865,7 @@ async function handleCodingTask(args: {
       sourceTaskId: isQa ? (currentTask?.source_task_id ?? null) : null,
       requestedSourceWorkspace: hintMatch?.[0] ?? null,
       specTaskId,
+      previousTestsDir: previousQa ? path.join(workspaceDirFor("qa-testing", previousQa), "tests") : null,
       browserImage: isQa
         ? () =>
             ensureQaBrowserImage(() =>
@@ -832,17 +894,7 @@ async function handleCodingTask(args: {
       err instanceof BrowserUnavailableError
     ) {
       // Deterministic failure: retrying cannot fix it. Say exactly what is wrong, once.
-      await ticketProvider.updateStatus({
-        department: payload.department,
-        taskId: payload.taskId,
-        status: "blocked",
-      });
-      await upsertTask({
-        taskId: payload.taskId,
-        department: payload.department,
-        channelId: payload.channelId,
-        status: "blocked",
-      });
+      await stopCoding({ payload, ticketProvider, status: "blocked" });
       writeLogbookEntry({
         department: payload.department,
         taskId: payload.taskId,
@@ -932,9 +984,11 @@ async function handleCodingTask(args: {
     status: "done",
   });
   // Tell the humans how contradictions in the specification were read, while they can still object
+  const known = new Set(change ? storedChecklist(change.baseTaskId)?.decisions : []);
+  const newDecisions = (loopRes.checklist?.decisions ?? []).filter((d) => !known.has(d));
   const decisions =
-    !isQa && loopRes.checklist?.decisions.length
-      ? `\n\n:scales: *Where the specification was unclear, this build and QA follow:*\n${loopRes.checklist.decisions.map((d) => `- ${d}`).join("\n")}\nReply in this thread to change one.`
+    !isQa && newDecisions.length
+      ? `\n\n:scales: *Where the specification was unclear, this build and QA follow:*\n${newDecisions.map((d) => `- ${d}`).join("\n")}\nReply in this thread to change one.`
       : "";
   await postThread(
     payload.channelId,
@@ -955,12 +1009,7 @@ async function handleCodingTask(args: {
   ) {
     const devTaskId = currentTask.source_task_id ?? currentTask.parent_task_id ?? "";
     await redisConnection.del(qaRoundsKey(devTaskId));
-    const devTask = devTaskId ? await getTask(devTaskId) : null;
-    const dynamicAppName = slugName(
-      devTask?.summary ?? currentTask.summary ?? `app-${currentTask.root_task_id}`,
-      `app-${currentTask.root_task_id}`,
-      32
-    );
+    const dynamicAppName = await resolveAppName(devTaskId || currentTask.root_task_id);
     await postThread(
       currentTask.root_channel_id,
       currentTask.root_task_id,
@@ -970,12 +1019,13 @@ async function handleCodingTask(args: {
       recordQaPass(devTaskId, {
         appName: dynamicAppName,
         treeHash: loopRes.verification.treeHash,
-        subject: devTask?.summary ?? "",
+        subject: (await getTask(devTaskId))?.summary ?? "",
       });
       const saved = await saveQaPassedVersion(devTaskId);
       if (saved) await postThread(currentTask.root_channel_id, currentTask.root_task_id, describeSave(saved));
     }
-    const spec = loadSpec(devTaskId);
+    const spec = loadFullSpec(devTaskId);
+    const isChange = loadChange(devTaskId) !== null;
     await agentQueue.add(
       "lead-task",
       {
@@ -983,7 +1033,7 @@ async function handleCodingTask(args: {
         taskId: currentTask.root_task_id,
         department: "product-management",
         channelId: currentTask.root_channel_id,
-        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 20_000)}\n\n${spec ? `Your PRD, as given to Development and QA:\n${specForPrompt(spec)}\n\n` : ""}Name every check QA lists as not tested or tested only in part, so the human who approves knows. Review against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
+        userText: `Release Readiness Gate: QA verification passed for QA task ${payload.taskId} (Dev task: ${devTaskId}).\n\nQA Summary:\n${loopRes.summary.slice(0, 20_000)}\n\n${spec ? `Your PRD, as given to Development and QA:\n${specForPrompt(spec)}\n\n` : ""}${isChange ? `This build changes the deployed app ${dynamicAppName}: approval updates the running app and keeps its stored data. Say what changes for its users.\n\n` : ""}Name every check QA lists as not tested or tested only in part, so the human who approves knows. Review against your PRD acceptance criteria and Quality Level. If ready for UAT, summarize readiness and emit ONE fenced \`\`\`deploy-env\`\`\` JSON block:\n\`\`\`deploy-env\n{"appName":"${dynamicAppName}","env":"uat","port":4100,"sourceTaskId":"${devTaskId}"}\n\`\`\``,
         requestedBy: "system:qa-passed",
         releaseSourceTaskId: devTaskId || undefined,
       },
@@ -1026,11 +1076,8 @@ async function afterDevPassed(args: {
     }
   }
 
-  const appName = slugName(
-    currentTask?.summary ?? `app-${payload.taskId}`,
-    `app-${payload.taskId}`
-  );
   if (ENV.targetRepoUrl) {
+    const appName = await resolveAppName(payload.taskId);
     const prRes = await commitDevSandboxToPr({
       appName,
       taskId: payload.taskId,
@@ -1122,6 +1169,32 @@ async function afterDevPassed(args: {
   }
 }
 
+/** What the PM has to know about earlier work when a human writes; empty for everything else. */
+async function pmContext(payload: LeadTaskPayload): Promise<string> {
+  if (payload.department !== "product-management" || /^(system|handoff):/.test(payload.requestedBy)) return "";
+  const releases = await loadReleases();
+  const urls = new Map(
+    (await listEnvironments()).filter((e) => e.env === "uat" && e.url).map((e) => [e.app_name, String(e.url)])
+  );
+  const own = pmThreadContext({
+    threadId: payload.taskId,
+    releases,
+    handoffGates: await listDevHandoffGates(payload.taskId),
+    urls,
+  });
+  if (own) return own;
+  const apps = [...new Set(releases.map((r) => r.appName))].slice(0, 20);
+  return otherAppsContext(
+    await Promise.all(
+      apps.map(async (appName) => ({
+        appName,
+        url: urls.get(appName),
+        threadLink: await threadLink(currentRelease(releases, appName)!.threadId),
+      }))
+    )
+  );
+}
+
 async function handleLeadTask(payload: LeadTaskPayload, jobId: string) {
   const dept = departments.get(payload.department);
   if (!dept) throw new Error(`Unknown department: ${payload.department}`);
@@ -1157,13 +1230,20 @@ async function handleLeadTask(payload: LeadTaskPayload, jobId: string) {
     return;
   }
 
+  const threadContext = await pmContext(payload);
+
   const raw =
     (await generateText({
       model: dept.model.lead,
       taskId: payload.taskId,
       channelId: payload.channelId,
       department: payload.department,
-      prompt: `${systemPrompt}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered or built in a single step, respond directly in **clean Markdown** (do NOT wrap in JSON).\n- ONLY if it genuinely needs parallel workers, respond with ONLY valid JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}`,
+      prompt: `${systemPrompt}${threadContext ? `\n\n---\n${threadContext}` : ""}\n\n---\nTask from Slack:\n${payload.userText}\n\nRULES:\n- NEVER reply with ETAs, promises of future work, or "we are working on it". Produce the complete deliverable immediately.\n- If this can be answered or built in a single step, respond directly in **clean Markdown** (do NOT wrap in JSON).${
+        // Workers would not see the thread's specification
+        threadContext
+          ? ""
+          : `\n- ONLY if it genuinely needs parallel workers, respond with ONLY valid JSON:\n{"mode":"delegate","subtasks":[{"title":"...","prompt":"..."}]}`
+      }`,
     })) || "";
 
   const trimmed = raw.trim();
@@ -1318,6 +1398,9 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
       const targetChannelId = await resolveSlackChannelId(slack, targetDept.channel);
       if (!targetChannelId) continue;
 
+      const base = h.changeOf ? currentRelease(await loadReleases(), h.changeOf) : undefined;
+      if (base) assertUsableBase(base.sourceTaskId);
+
       // Dedupe before posting to Slack; release claim if dispatch fails so retries can recover
       const dedupeKey = `handoff-sent:${payload.gateId}:${idx}`;
       const claimed = await redisConnection.set(dedupeKey, "1", "EX", 86400, "NX");
@@ -1334,13 +1417,14 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
 
         const posted = await slack.chat.postMessage({
           channel: targetChannelId,
-          text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*\n\n${h.prompt}${sourceWorkspaceHint}`,
+          text: `:incoming_envelope: *Handoff from ${payload.department}* (source \`task:${payload.taskId}\`)\n*${h.title}*${base ? `\n_Change to the deployed app \`${base.appName}\`, continuing from \`task:${base.sourceTaskId}\`_` : ""}\n\n${h.prompt}${sourceWorkspaceHint}`,
         });
         const newTaskId = posted.ts ?? `${Date.now()}`;
         if (h.department === "development") {
           // The ticket is only the PM's summary; Development and QA also need the text behind it.
           const spec = typeof payload.payload.spec === "string" ? payload.payload.spec : "";
           saveSpec(newTaskId, `## Development ticket: ${h.title}\n${h.prompt}\n\n## Product specification\n${spec || "(none)"}`);
+          if (base) saveApp(newTaskId, { appName: base.appName, baseTaskId: base.sourceTaskId });
         }
         await upsertTask({
           taskId: newTaskId,
@@ -1353,6 +1437,7 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
           rootChannelId,
           sourceTaskId: payload.taskId,
         });
+        if (h.department === "development") await recordDispatch(payload.gateId, newTaskId);
         await agentQueue.add(
           "lead-task",
           {
@@ -1538,7 +1623,13 @@ async function handleApprovedAction(payload: ApprovedActionPayload) {
     const spec = payload.payload.spec as DeploySpec | undefined;
     if (spec?.appName) {
       assertSameBuild(payload);
-      const res = await runDeploy({ taskId: payload.taskId, spec });
+      const res = await oneAtATime(spec.appName, async () => {
+        const conflict = deployConflict(spec, spec.sourceTaskId ?? payload.taskId, await loadReleases());
+        if (conflict) throw new BuildIntegrityError(conflict);
+        const deployed = await runDeploy({ taskId: payload.taskId, spec });
+        await markGateDeployed(payload.gateId);
+        return deployed;
+      });
       if (payload.channelId) {
         await postThread(
           payload.channelId,

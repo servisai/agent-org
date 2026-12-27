@@ -133,6 +133,77 @@ export async function resolveApprovalGate(params: {
   return res.rows[0] ?? null;
 }
 
+export interface DeployGateRow {
+  id: number;
+  task_id: string;
+  action_category: string;
+  payload: Record<string, unknown>;
+  decided_at: Date | null;
+  /** The deployment failed and a retry was offered. */
+  has_retry: boolean;
+}
+
+/** Every approved deployment, for releases.ts to work out what is live. */
+export async function listApprovedDeployGates(): Promise<DeployGateRow[]> {
+  const res = await db.query<DeployGateRow>(
+    `
+    SELECT id, task_id, action_category, payload, decided_at,
+      EXISTS (SELECT 1 FROM approval_gates r WHERE (r.payload->>'retryOfGateId')::int = g.id) AS has_retry
+    FROM approval_gates g
+    WHERE status = 'approved' AND action_category IN ('deploy_uat', 'promote_prod')
+    `
+  );
+  return res.rows;
+}
+
+export async function markGateDeployed(gateId: number): Promise<void> {
+  await db.query(
+    `UPDATE approval_gates SET payload = payload || jsonb_build_object('deployedAt', $2::text) WHERE id = $1`,
+    [gateId, new Date().toISOString()]
+  );
+}
+
+export interface HandoffGateRow {
+  id: number;
+  status: "pending" | "approved" | "rejected";
+  payload: Record<string, unknown>;
+}
+
+/** Tickets the PM proposed for Development in this thread, newest first. */
+export async function listDevHandoffGates(taskId: string): Promise<HandoffGateRow[]> {
+  const res = await db.query<HandoffGateRow>(
+    `
+    SELECT id, status, payload FROM approval_gates
+    WHERE task_id = $1 AND action_category = 'handoff'
+      AND payload->'handoffs' @> '[{"department": "development"}]'
+    ORDER BY id DESC
+    `,
+    [taskId]
+  );
+  return res.rows;
+}
+
+/** Remember which Development task a ticket became. */
+export async function recordDispatch(gateId: number, devTaskId: string): Promise<void> {
+  await db.query(
+    `UPDATE approval_gates
+     SET payload = jsonb_set(payload, '{dispatched}', COALESCE(payload->'dispatched', '[]') || to_jsonb($2::text))
+     WHERE id = $1`,
+    [gateId, devTaskId]
+  );
+}
+
+/** The QA task that passed this Development build. */
+export async function findPassedQaTask(devTaskId: string): Promise<string | null> {
+  const res = await db.query<{ task_id: string }>(
+    `SELECT task_id FROM tasks
+     WHERE department = 'qa-testing' AND source_task_id = $1 AND status = 'done'
+     ORDER BY updated_at DESC LIMIT 1`,
+    [devTaskId]
+  );
+  return res.rows[0]?.task_id ?? null;
+}
+
 /**
  * Whether another deployment of the same app and environment was approved after the one this retry
  * gate repeats. Retrying then would put the older build over the newer one.

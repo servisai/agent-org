@@ -4,6 +4,7 @@ import path from "node:path";
 import { QA_BROWSER_IMAGE } from "./qaBrowser.js";
 import { SANDBOX_DATABASE_URL, ServiceName, startSandboxPostgres } from "./services.js";
 import {
+  BASE_DIR,
   copyWorkspace,
   resolveInside,
   resolveSourceWorkspace,
@@ -89,6 +90,8 @@ export function buildDockerArgs(p: {
   command: string;
   workdir?: string;
   readOnlyApp?: boolean;
+  /** Also mount <workspace>/base, the version that is deployed now. */
+  readOnlyBase?: boolean;
 }): string[] {
   const workdir = p.workdir ? p.workdir.replace(/^\/+|\/+$/g, "") : "";
   if (workdir && (!/^[a-zA-Z0-9._/-]+$/.test(workdir) || workdir.split("/").includes(".."))) {
@@ -98,6 +101,7 @@ export function buildDockerArgs(p: {
   const browser = p.image === QA_BROWSER_IMAGE;
   const mounts = ["-v", `${p.workspaceDir}:/workspace`];
   if (p.readOnlyApp) mounts.push("-v", `${path.join(p.workspaceDir, "app")}:/workspace/app:ro`);
+  if (p.readOnlyBase) mounts.push("-v", `${path.join(p.workspaceDir, BASE_DIR)}:/workspace/${BASE_DIR}:ro`);
   return [
     "run",
     "--rm",
@@ -178,6 +182,7 @@ export async function runInDockerSandbox(params: {
     command: params.spec.command,
     workdir: params.spec.workdir,
     readOnlyApp,
+    readOnlyBase: readOnlyApp && fs.existsSync(path.join(workspaceDir, BASE_DIR)),
   });
 
   const run = new Promise<SandboxResult>((resolve) => {

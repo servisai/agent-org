@@ -18,6 +18,8 @@ export interface Check {
   text: string;
   /** Observable by a user in the interface, so it has to be tested in a browser. */
   ui: boolean;
+  /** Taken over from the deployed version and tested again, so a change cannot break it unnoticed. */
+  carried?: boolean;
 }
 
 export interface Checklist {
@@ -27,6 +29,8 @@ export interface Checklist {
   decisions: string[];
   /** The model's split was unusable, so there is one coarse check per requirement. */
   fallback?: boolean;
+  /** Checks of the deployed version that this change replaces. */
+  retired?: Check[];
 }
 
 const MAX_CHECKS = 60;
@@ -46,6 +50,58 @@ export function loadSpec(devTaskId: string | null | undefined): string | null {
   if (!devTaskId) return null;
   const file = specFile(devTaskId, "md");
   return fs.existsSync(file) ? fs.readFileSync(file, "utf-8") : null;
+}
+
+/** The app a Development task builds, and for a change the build it starts from. */
+export interface AppRecord {
+  appName: string;
+  baseTaskId?: string;
+}
+
+export function saveApp(devTaskId: string, app: AppRecord): void {
+  const file = specFile(devTaskId, "app.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(app), "utf-8");
+}
+
+export function loadApp(devTaskId: string | null | undefined): AppRecord | null {
+  if (!devTaskId) return null;
+  const file = specFile(devTaskId, "app.json");
+  return fs.existsSync(file) ? (JSON.parse(fs.readFileSync(file, "utf-8")) as AppRecord) : null;
+}
+
+/** The record of a task that changes a deployed app; null for a first version. */
+export function loadChange(devTaskId: string | null | undefined): Required<AppRecord> | null {
+  const app = loadApp(devTaskId);
+  return app?.baseTaskId ? { appName: app.appName, baseTaskId: app.baseTaskId } : null;
+}
+
+export function storedAppNames(): string[] {
+  const dir = path.join(workspacesRoot(), "specs");
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".app.json"))
+    .map((f) => (JSON.parse(fs.readFileSync(path.join(dir, f), "utf-8")) as AppRecord).appName);
+}
+
+/** This build and the versions it was built on, newest first. */
+export function lineage(devTaskId: string): string[] {
+  const ids: string[] = [];
+  for (let id: string | undefined = devTaskId; id && !ids.includes(id); id = loadChange(id)?.baseTaskId) ids.push(id);
+  return ids;
+}
+
+/** The specification of a build, including those of the versions it changes, newest first. */
+export function loadFullSpec(devTaskId: string | null | undefined): string | null {
+  if (!devTaskId) return null;
+  const specs = lineage(devTaskId)
+    .map((id) => loadSpec(id)?.trim())
+    .filter((s): s is string => Boolean(s));
+  if (specs.length === 0) return null;
+  return `${specs.join(
+    "\n\n# Specification of the version before this change\nStill valid, except where a change above says otherwise.\n\n"
+  )}\n`;
 }
 
 /** Record what a human wrote in the Development thread, so no later run loses it. */
@@ -68,9 +124,9 @@ export function specFromPmOutput(output: string): string {
     .trim();
 }
 
-export function specForPrompt(spec: string): string {
-  if (spec.length <= MAX_SPEC_CHARS) return spec;
-  return `${spec.slice(0, MAX_SPEC_CHARS)}\n\n[Specification cut off here: ${spec.length - MAX_SPEC_CHARS} more characters]`;
+export function specForPrompt(spec: string, max = MAX_SPEC_CHARS): string {
+  if (spec.length <= max) return spec;
+  return `${spec.slice(0, max)}\n\n[Specification cut off here: ${spec.length - max} more characters]`;
 }
 
 // --- Checklist -------------------------------------------------------------------------------
@@ -81,17 +137,19 @@ const reqIds = (text: string) => [
   ...new Set([...text.matchAll(/\bREQ-(\d+)\b/gi)].map((m) => `REQ-${Number(m[1])}`)),
 ];
 
+const RULES_FOR_CHECKS = `- One check per testable rule. Split sentences, bullets and tables that hold several rules: every limit, default value, error message, empty or invalid input, button, and effect of one control on another is its own check.
+- Each check must be understandable alone: state the action and the exact expected result, quoting exact texts and values from the specification.
+- Leave out statements that no test can decide, such as opinions.
+- Leave out how the app is packaged or hosted (Docker, Docker Compose, volumes, ports, cloud services): the runtime deploys every app its own way. Keep the behaviour behind it, for example "data is still there after a restart".
+- "ui" is true when a user would observe the result on a screen, also when it is a calculated value.`;
+
 export function checklistPrompt(spec: string): string {
   return `Split the specification below into acceptance checks. Developers build against this list and testers must test every item, so a rule you leave out will not be tested.
 
 Rules:
-- One check per testable rule. Split sentences, bullets and tables that hold several rules: every limit, default value, error message, empty or invalid input, button, and effect of one control on another is its own check.
-- Each check must be understandable alone: state the action and the exact expected result, quoting exact texts and values from the specification.
+${RULES_FOR_CHECKS}
 - Read every section, not only the numbered requirements. Goals, success metrics, scenarios, tables and notes often contain testable rules too (a size, a visual cue, a limit), and each of those needs a check.
 - Cover everything in the ticket's scope. If the ticket covers only part of the specification, leave out the rest. Do not invent requirements.
-- Leave out statements that no test can decide, such as opinions.
-- Leave out how the app is packaged or hosted (Docker, Docker Compose, volumes, ports, cloud services): the runtime deploys every app its own way. Keep the behaviour behind it, for example "data is still there after a restart".
-- "ui" is true when a user would observe the result on a screen, also when it is a calculated value.
 - When the specification contradicts itself, choose one reading (numbered requirements win over examples, wireframes and scenarios), write the check for that reading only, and add a line to "decisions".
 - At most ${MAX_CHECKS} checks.
 
@@ -143,10 +201,10 @@ function parseJsonObject(reply: string): Record<string, unknown> | null {
 }
 
 /** Number usable checks from AC-<first> on. */
-function toChecks(raw: unknown, first = 1): Check[] {
+function toChecks(raw: unknown, first = 1, limit = MAX_CHECKS - first + 1): Check[] {
   return ((Array.isArray(raw) ? raw : []) as Array<Partial<Check> | null>)
     .filter((c) => typeof c?.text === "string" && c.text.trim())
-    .slice(0, Math.max(0, MAX_CHECKS - first + 1))
+    .slice(0, Math.max(0, limit))
     .map((c, i) => ({
       id: `AC-${first + i}`,
       req: typeof c?.req === "string" ? c.req.trim() : "",
@@ -168,22 +226,139 @@ export function fallbackChecklist(spec: string): Checklist {
   return { specHash: specHash(spec), checks, decisions: [], fallback: true };
 }
 
-/** Load the checklist for this specification, or create it with \`ask\` and store it. */
+export function storedChecklist(devTaskId: string): Checklist | null {
+  try {
+    const list = JSON.parse(fs.readFileSync(specFile(devTaskId, "checks.json"), "utf-8")) as Checklist;
+    return Array.isArray(list.checks) ? list : null;
+  } catch {
+    return null; // missing or unreadable
+  }
+}
+
+// --- Changes to a deployed app ---------------------------------------------------------------
+
+export const UPGRADE_CHECK =
+  "Records saved with the previous version, including some with every field filled in and some with the optional fields empty, are unchanged after the update to this version, are shown, and can be edited and saved";
+
+export function changePrompt(change: string, before: Checklist): string {
+  return `An app is in use, and the change request below will be made to it. "Existing checks" is everything testers verify on the version in use. Write the acceptance checks for the change, and say which existing checks it makes wrong. Developers build against the result and testers must test every item.
+
+Rules:
+${RULES_FOR_CHECKS}
+- Write checks only for what the change request adds or alters. Existing checks that are not retired are tested again as they are, so do not repeat them.
+- Retire an existing check when a correct implementation of the change would no longer pass it. When only a part of it changes, retire it and write its complete new version. Never retire a check just because it is related.
+- When the change request is unclear, choose the reading that changes the least and add a line to "decisions".
+- At most ${MAX_CHECKS} new checks.
+
+Reply with only this JSON:
+{"checks":[{"req":"REQ-7","text":"...","ui":true}],"retired":["AC-3"],"decisions":["..."]}
+
+---
+## Existing checks
+${renderChecklist(before)}
+
+---
+## Change request
+${specForPrompt(change)}`;
+}
+
+export function changeReviewPrompt(change: string, list: Checklist): string {
+  return `An app is in use and will be changed. Below are the change request and the acceptance checks for the new version: those marked (existing) come from the version in use, the others were written for the change. Look for two mistakes:
+- A testable rule in the change request that no check covers. Write the missing check, understandable alone, with the action and the exact expected result. Do not invent requirements.
+- An (existing) check that a correct implementation of the change can no longer pass. List its id under "retired", and add its corrected version to "missing" if part of it still applies.
+
+Reply with only this JSON (empty lists when nothing is wrong):
+{"missing":[{"req":"REQ-7","text":"...","ui":true}],"retired":["AC-3"]}
+
+---
+## Checks
+${renderChecklist(list)}
+
+---
+## Change request
+${specForPrompt(change)}`;
+}
+
+/** The previous version's checks that still hold, with their ids, plus new ones for the change. */
+async function changeChecklist(p: {
+  change: string;
+  before: Checklist;
+  hash: string;
+  upgrade: boolean;
+  ask: (prompt: string) => Promise<string>;
+}): Promise<Checklist> {
+  const prompt = changePrompt(p.change, p.before);
+  let raw = parseJsonObject(await p.ask(prompt));
+  if (toChecks(raw?.checks).length === 0) {
+    raw = parseJsonObject(
+      await p.ask(`${prompt}\n\n---\nYour previous reply was not usable JSON with at least one check. Reply with only the JSON object.`)
+    );
+  }
+  // Ids are never used twice: a leftover test must not count for another check
+  let next = 1 + Math.max(0, ...[...p.before.checks, ...(p.before.retired ?? [])].map((c) => Number(c.id.slice(3))));
+  const added = toChecks(raw?.checks, next, MAX_CHECKS);
+  const fallback = added.length === 0;
+  if (fallback) added.push({ id: `AC-${next}`, req: "", text: "Everything the change request states", ui: true });
+  next += added.length;
+
+  const retired: Check[] = [];
+  let checks: Check[] = [...p.before.checks.map((c) => ({ ...c, carried: true })), ...added];
+  const retire = (ids: unknown) => {
+    const wrong = new Set((Array.isArray(ids) ? ids : []).flatMap((id) => checkIdsIn(String(id))));
+    const gone = (c: Check) => c.carried === true && c.text !== UPGRADE_CHECK && wrong.has(c.id);
+    retired.push(...checks.filter(gone));
+    checks = checks.filter((c) => !gone(c));
+  };
+  const decisions = [
+    ...p.before.decisions,
+    ...(Array.isArray(raw?.decisions) ? raw.decisions : []).filter((d): d is string => typeof d === "string"),
+  ];
+  if (!fallback) {
+    retire(raw?.retired);
+    const review = parseJsonObject(
+      await p.ask(changeReviewPrompt(p.change, { specHash: p.hash, checks, decisions }))
+    );
+    retire(review?.retired);
+    const missing = toChecks(review?.missing, next, MAX_CHECKS - added.length);
+    checks.push(...missing);
+    next += missing.length;
+  }
+  if (p.upgrade && !checks.some((c) => c.text === UPGRADE_CHECK)) {
+    checks.push({ id: `AC-${next}`, req: "", text: UPGRADE_CHECK, ui: false });
+  }
+  return { specHash: p.hash, checks, decisions, retired, ...(fallback ? { fallback } : {}) };
+}
+
+/** Load the checklist for this specification, or create it with `ask` and store it. */
 export async function ensureChecklist(p: {
   devTaskId: string;
   spec: string;
+  /** A change to an app whose stored data has to survive the update. */
+  upgrade?: boolean;
   ask: (prompt: string) => Promise<string>;
 }): Promise<Checklist> {
-  const file = specFile(p.devTaskId, "checks.json");
-  if (fs.existsSync(file)) {
-    try {
-      const stored = JSON.parse(fs.readFileSync(file, "utf-8")) as Checklist;
-      if (stored.specHash === specHash(p.spec) && Array.isArray(stored.checks)) return stored;
-    } catch {
-      // unreadable: create it again
-    }
-  }
+  const hash = specHash(p.spec);
+  const stored = storedChecklist(p.devTaskId);
+  if (stored?.specHash === hash) return stored;
 
+  const change = loadChange(p.devTaskId);
+  const before = change ? storedChecklist(change.baseTaskId) : null;
+  const list = before?.checks.length
+    ? await changeChecklist({
+        change: loadSpec(p.devTaskId) ?? p.spec,
+        before,
+        hash,
+        upgrade: p.upgrade === true,
+        ask: p.ask,
+      })
+    : await firstChecklist(p);
+  const file = specFile(p.devTaskId, "checks.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(list, null, 2), "utf-8");
+  return list;
+}
+
+async function firstChecklist(p: { spec: string; ask: (prompt: string) => Promise<string> }): Promise<Checklist> {
   const prompt = checklistPrompt(p.spec);
   const first =
     parseChecklist(await p.ask(prompt), p.spec).list ??
@@ -195,13 +370,11 @@ export async function ensureChecklist(p: {
     const missing = uncoveredReqs(p.spec, list.checks);
     if (missing.length > 0) list.decisions.push(`No check covers ${missing.join(", ")}: treated as outside this ticket.`);
   }
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(list, null, 2), "utf-8");
   return list;
 }
 
 export function renderChecklist(list: Checklist): string {
-  const lines = list.checks.map((c) => `- ${c.id}${c.req ? ` (${c.req})` : ""}${c.ui ? " [screen]" : ""}: ${c.text}`);
+  const lines = list.checks.map((c) => `- ${c.id}${c.req ? ` (${c.req})` : ""}${c.ui ? " [screen]" : ""}${c.carried ? " (existing)" : ""}: ${c.text}`);
   const decisions = list.decisions.length
     ? `\n\nDecisions where the specification is unclear (Development and QA both follow these):\n${list.decisions.map((d) => `- ${d}`).join("\n")}`
     : "";
